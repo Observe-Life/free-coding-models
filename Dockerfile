@@ -6,7 +6,7 @@ RUN addgroup -g 1001 fcm && \
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml ./
-RUN npm install -g corepack RUN corepack enable && corepack prepareRUN corepack enable && corepack prepare corepack enable RUN corepack enable && corepack prepareRUN corepack enable && corepack prepare corepack prepare pnpm@10.33.2 --activate && \
+RUN npm install -g corepack && corepack enable && corepack prepare pnpm@10.33.2 --activate && \
     pnpm install --frozen-lockfile --prod
 
 COPY web/dist ./web/dist
