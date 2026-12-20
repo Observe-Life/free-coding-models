@@ -39,7 +39,7 @@ Your **favorites** (star models with `F` in the main table) automatically become
 
 ### 1. Probe mechanism (adaptive cadence)
 
-The daemon sends a 1-token chat-completion ping to every model in the active set. It measures latency **and** status code, not just reachability, so a wrong API key is caught and the circuit breaker opens. Probe modes (cycle with `I` inside the Router Dashboard, or `POST /daemon/probe-mode`):
+The daemon sends a 1-token chat-completion ping to every model in the active set. It measures latency **and** status code, not just reachability, so a wrong API key is caught and the seat is marked as an auth error. Probe modes (cycle with `I` inside the Router Dashboard, or `POST /daemon/probe-mode`):
 
 | Mode | Interval | Use when |
 |------|----------|----------|
@@ -47,19 +47,18 @@ The daemon sends a 1-token chat-completion ping to every model in the active set
 | `balanced` (default) | 30s | Everyday use |
 | `aggressive` | 10s | You are actively debugging routing |
 
-### 2. Circuit breaker (per-model state)
+### 2. Cold storage (per-model state)
 
 | State | Meaning |
 |-------|---------|
-| Healthy | Last probe returned 2xx, route here freely |
-| Down | Last 3 probes failed, skip until cooldown |
-| Recovering | Cooldown expired, retrying with 1 request |
+| Normal | Healthy, route here freely |
+| Cold storage | 3 consecutive failures (or one quota/rate-limit failure) put the seat in cold storage: every call skips it until the unlock time (default 24h, configurable globally or per set). At the deadline it returns to normal unconditionally and any companion auth-error/quota-pause state is cleared. Probes keep running but never release a seat early. |
 | Auth error | 401/403, your API key is wrong for this model |
 | Deprecated | Removed from the catalog, will be replaced |
 
 ### 3. Failover order (family preserving)
 
-Models are tried in priority order; a `Recovering` / `Down` / `Auth error` model is skipped and the request goes to the next healthy one. When a model fails, the router first looks for the **same model family on another provider** (e.g. `nvidiaNim/deepseek-v4-pro` down → `sambanova/DeepSeek-V3.1` next), so your coding assistant keeps the same model behavior mid-conversation instead of silently switching families. If no same-family alternative is healthy, it falls back to plain priority order. Families covered: Claude, DeepSeek, Gemini, GPT, Nemotron, Llama, MiniMax, Qwen, Kimi, GLM, Mistral, OpenAI o-series. The toggle lives on the Router Dashboard's set panel (**Family failover: on/off**, on by default, stored per set as `familyFailover`), and family hops are tagged `family` in the request log. If *all* models fail, you get a `503` with a `models_tried` list in the body for debugging.
+Models are tried in priority order; a `Cold storage` / `Auth error` / quota-paused model is skipped and the request goes to the next healthy one. When a model fails, the router first looks for the **same model family on another provider** (e.g. `nvidiaNim/deepseek-v4-pro` down → `sambanova/DeepSeek-V3.1` next), so your coding assistant keeps the same model behavior mid-conversation instead of silently switching families. If no same-family alternative is healthy, it falls back to plain priority order. Families covered: Claude, DeepSeek, Gemini, GPT, Nemotron, Llama, MiniMax, Qwen, Kimi, GLM, Mistral, OpenAI o-series. The toggle lives on the Router Dashboard's set panel (**Family failover: on/off**, on by default, stored per set as `familyFailover`), and family hops are tagged `family` in the request log. If *all* models fail, you get a `503` with a `models_tried` list in the body for debugging.
 
 ### 4. Auto-heal (on by default)
 
@@ -73,7 +72,7 @@ Before forwarding to a provider, the router runs a small normalizer keyed on the
 
 - Priority order works immediately on cold start, then probes refine health over time.
 - **Transient failures** (`429`, `500`, `502`, `503`, timeouts) fail over to the next model.
-- **Auth problems** (`401`, `403`, missing keys) are marked separately so bad credentials never poison the circuit breaker; after one provider returns an auth error, the router skips the rest of that provider for the current request.
+- **Auth problems** (`401`, `403`, missing keys) are marked separately so bad credentials never count toward cold storage; after one provider returns an auth error, the router skips the rest of that provider for the current request.
 - Upstream HTML maintenance pages and malformed "successful" JSON are treated as retryable provider failures instead of being forwarded to your tool.
 - A `200` whose **content** is a provider billing notice (for example Pollinations "not enough credits" or "needs paid Pollen") is treated as a failed model: the router cools it down, pauses it, and fails over before the text reaches your tool, in streaming and non-streaming mode alike. If every model in the set is out of credits, you get `402` with `error.code: "provider_credit_exhausted"` instead of the provider's text in your chat.
 - Quota/rate-limit failures include retry headers in the final router `503` payload when providers expose them.

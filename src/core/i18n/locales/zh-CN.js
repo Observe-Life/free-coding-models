@@ -465,7 +465,6 @@ export default Object.freeze({
   'router.cold.normal': '正常',
   'router.cold.active': '冷藏中',
   'router.cold.detail': '冷藏中 · {reason} · {until} 解卡',
-  'router.cold.activeShort': '冷藏中',
   'router.circuit.authError': '认证失败',
   'router.circuit.deprecated': '已弃用',
   'router.circuit.unsupported': '不支持',

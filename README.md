@@ -192,7 +192,7 @@ A real-time browser control center for the same catalog: full filter/sort parity
 
 ## 🔀 The Smart Model Router
 
-A local OpenAI-compatible daemon: point any coding tool at `http://localhost:19280/v1` with model `fcm` (key `fcm-local`) and FCM routes every request to the best available model in your active set. Adaptive health probes, per-model circuit breakers, family-preserving failover, auto-heal of broken sets, and a Playground chat to try it without configuring a tool.
+A local OpenAI-compatible daemon: point any coding tool at `http://localhost:19280/v1` with model `fcm` (key `fcm-local`) and FCM routes every request to the best available model in your active set. Adaptive health probes, per-model cold storage, family-preserving failover, auto-heal of broken sets, and a Playground chat to try it without configuring a tool.
 
 ```bash
 free-coding-models --daemon-bg      # start
@@ -200,11 +200,11 @@ free-coding-models --daemon-status  # inspect
 free-coding-models --daemon-stop    # stop
 ```
 
-> 📖 **Full guide (probes, circuit breaker, failover, Playground, `--sync-set`, REST API):** [`docs/router.md`](./docs/router.md)
+> 📖 **Full guide (probes, cold storage, failover, Playground, `--sync-set`, REST API):** [`docs/router.md`](./docs/router.md)
 
 ### 🧪 Router v2 engine (built in)
 
-The router daemon now runs the hardened v2 engine internally: content-validated failover (a 200 with empty or garbage output is a failure and fails over), quota-aware routing with `Retry-After` pauses, persisted circuit breakers with a DEGRADED warning state, per-request decision traces, an Anthropic `/v1/messages` endpoint, and "test via router" actions that exercise the real routing chain. Same command, same port, same endpoints - existing setups upgrade by updating the package.
+The router daemon now runs the hardened v2 engine internally: content-validated failover (a 200 with empty or garbage output is a failure and fails over), quota-aware routing with `Retry-After` pauses, persisted cold storage (3 consecutive failures or one quota failure → skipped until the unlock time, default 24h, automatic return at the deadline), per-request decision traces, an Anthropic `/v1/messages` endpoint, and "test via router" actions that exercise the real routing chain. Same command, same port, same endpoints - existing setups upgrade by updating the package.
 
 Open the TUI with `Shift+V` (or the "Router v2" entry in the Web Dashboard) to see the live fallback chain, per-request attempt chains and run pinned-model tests (`Ctrl+T`). Docs: [`docs/router-v2.md`](./docs/router-v2.md).
 

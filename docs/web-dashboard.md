@@ -32,7 +32,7 @@ The model table uses the full viewport width under a sticky header + filter bar,
 | **Detail panel** | Slide-in on row click: install-endpoint + per-row benchmark, favorite toggle + reorder, latency trend chart, all stats |
 | **Command palette** | `Cmd+K` / `Ctrl+P`, the only global shortcut. Fuzzy search across views, theme, ping mode, reset, export, and the full TUI command registry |
 | **Smart Recommend** | The 3-question wizard with Top 3 shared-score recommendations and Pin + install actions |
-| **Router Dashboard** | Daemon start/stop, model health table with circuit-breaker badges, request log, probe-mode selector, "Probe all" benchmark, and a Test Router mini-playground |
+| **Router Dashboard** | Daemon start/stop, model health table with cold-storage badges, request log, probe-mode selector, "Probe all" benchmark, and a Test Router mini-playground |
 | **Token Usage** | (inside Analytics) today + all-time summary, 7-day bar chart, top models and providers breakdown |
 | **Settings parity** | Theme (auto/dark/light), favorites pinned mode, Startup AI Speed Scan, shell-env export, per-provider Test key button. All persisted to the same `~/.free-coding-models.json` the TUI uses |
 

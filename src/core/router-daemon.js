@@ -2791,7 +2791,7 @@ export class RouterRuntime {
 
   sendProtocolError(res, protocol, statusCode, message, requestId, extra = {}) {
     if (protocol === 'anthropic') {
-      sendJson(res, statusCode, anthropicErrorPayload(anthropicErrorTypeForStatus(statusCode), message), {
+      sendJson(res, statusCode, anthropicErrorPayload(anthropicErrorTypeForStatus(statusCode), message, extra.payload), {
         'x-request-id': requestId,
         ...extra.headers,
       })

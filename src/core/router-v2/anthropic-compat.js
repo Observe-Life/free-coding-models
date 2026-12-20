@@ -397,8 +397,15 @@ export function createAnthropicStreamTransformer({ model } = {}) {
  * @param {string} type - one of the Anthropic error types
  * @param {string} message
  */
-export function anthropicErrorPayload(type, message) {
-  return { type: 'error', error: { type, message } }
+export function anthropicErrorPayload(type, message, details = null) {
+  return {
+    type: 'error',
+    error: {
+      type,
+      message,
+      ...(details && typeof details === 'object' ? details : {}),
+    },
+  }
 }
 
 /**

@@ -465,7 +465,6 @@ export default Object.freeze({
   'router.cold.normal': 'Normal',
   'router.cold.active': 'Cold storage',
   'router.cold.detail': 'Cold storage · {reason} · unlocks {until}',
-  'router.cold.activeShort': 'Cold',
   'router.circuit.authError': 'Auth error',
   'router.circuit.deprecated': 'Deprecated',
   'router.circuit.unsupported': 'Unsupported',

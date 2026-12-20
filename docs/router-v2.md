@@ -39,12 +39,14 @@ free-coding-models --daemon-stop      # stop it
    `429` response to your tool carries a `Retry-After` header.
 4. **Blame attribution.** Client-caused `4xx` (bad payload, unsupported
    field, body too large) fail over to the next model but never count toward
-   circuit breakers, so one malformed request can no longer open circuits on
-   three healthy models. Client disconnects never mark failures at all.
-5. **Persisted circuit breakers.** Breaker state survives daemon restarts
-   (`~/.free-coding-models-router-v2-breakers.json`). New `DEGRADED` warning
-   state at 60% of the failure threshold, and escalating cooldowns for
-   repeatedly-tripping models (capped at 16x).
+   cold storage, so one malformed request can no longer put three healthy
+   models into cold storage. Client disconnects never mark failures at all.
+5. **Persisted cold storage.** Per-seat cold-storage state survives daemon
+   restarts (`~/.free-coding-models-router-v2-cold-storage.json`). A seat
+   enters cold storage after 3 consecutive failures or one quota/rate-limit
+   failure; every call skips it while cold, and when the unlock time passes
+   (default 24h, configurable globally or per set) it returns to normal
+   unconditionally, clearing any companion auth-error/quota-pause state.
 6. **Decision traces.** Every response carries `x-fcm-v2-model`,
    `x-fcm-v2-attempts` and `x-fcm-v2-decision` headers, and every request is
    persisted to a local history (`~/.free-coding-models-router-v2-history.json`)
@@ -85,7 +87,7 @@ model: "fcm:@provider/modelId"
 
 A pinned request routes to exactly that model with failover disabled, while
 still exercising the whole chain: schema normalization, pre-prompt, content
-gate, breaker updates. This is what the new test actions use:
+gate, cold-storage updates. This is what the new test actions use:
 
 | Surface | Action |
 |---|---|
@@ -106,8 +108,9 @@ tests measure the exact path your coding traffic takes.
 | `contentValidation` | `strict` | `strict` / `basic` / `off` response content gate |
 | `lastResortModel` | off | Final model tried when the whole set fails |
 
-Circuit breaker thresholds, probe modes and sets are shared with v1 and keep
-their existing keys.
+Cold-storage settings (`router.coldStorage.durationMs`, per-set
+`coldStorageDurationMs`), probe modes and sets are shared and keep their
+existing keys.
 
 ## Dashboard API (local, on the v2 port)
 
@@ -115,7 +118,7 @@ their existing keys.
 - `GET /api/router-v2/history?limit=50` - persisted request chains
 - `GET /api/router-v2/traces` - recent decision traces
 - `POST /api/router-v2/test` `{ provider, model }` - one pinned test
-- `GET /api/router-v2/events` - SSE: probe, circuit, request, set events
+- `GET /api/router-v2/events` - SSE: probe, cold_storage, request, set_change, config, models events
 
 ## Known beta limits
 

@@ -337,16 +337,6 @@ function formatPercent(value) {
   return `${Math.round(value * 100)}%`
 }
 
-function modelStateBadge(state) {
-  const label = safeString(state, 'UNKNOWN').toUpperCase()
-  if (label === 'NORMAL') return themeColors.success(`● ${t('router.cold.normal').toUpperCase()}`)
-  if (label === 'COLD') return themeColors.warningBold(`❄ ${t('router.cold.active').toUpperCase()}`)
-  if (label === 'AUTH_ERROR') return themeColors.error('⚠ AUTH')
-  if (label === 'STALE') return themeColors.dim('💀 STALE')
-  if (label === 'UNSUPPORTED') return themeColors.dim('× UNSUP')
-  return themeColors.dim(`? ${label}`)
-}
-
 function formatColdClock(iso) {
   const ms = Date.parse(iso)
   if (!Number.isFinite(ms)) return '-'

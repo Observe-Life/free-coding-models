@@ -528,6 +528,47 @@ describe('cold storage: whole-group cold (验收尺 3)', () => {
     })
   })
 
+  it('Anthropic /v1/messages all-cold error body lists each seat unlock time', async () => {
+    await withMockProvider(() => ({ status: 503, body: { error: { message: 'down' } } }), async (groq) => {
+      await withMockProvider(() => ({ status: 503, body: { error: { message: 'down' } } }), async (nvidia) => {
+        await withSourceUrls({ groq: groq.url, nvidia: nvidia.url }, async () => {
+          const config = buildColdTestConfig([
+            { provider: 'groq', model: TEST_MODELS.groq, priority: 1 },
+            { provider: 'nvidia', model: TEST_MODELS.nvidia, priority: 2 },
+          ], { maxRetries: 2 })
+          await withColdRouter(config, async ({ runtime, baseUrl }) => {
+            for (let i = 0; i < 3; i += 1) {
+              const response = await postChat(baseUrl)
+              await response.text()
+            }
+            assert.equal(runtime.coldStorage.get(`groq/${TEST_MODELS.groq}`).state, 'COLD')
+            assert.equal(runtime.coldStorage.get(`nvidia/${TEST_MODELS.nvidia}`).state, 'COLD')
+            const groqHits = groq.requests.length
+            const nvidiaHits = nvidia.requests.length
+
+            const response = await fetch(`${baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: 'fcm', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }),
+            })
+            assert.equal(response.status, 503)
+            const payload = await response.json()
+            assert.equal(payload.type, 'error')
+            assert.match(payload.error?.message || '', /No available routes/i)
+            assert.equal(payload.error?.cold_storage?.length, 2, 'Anthropic error body must list every cold seat')
+            for (const detail of payload.error.cold_storage) {
+              assert.ok(detail.model)
+              assert.ok(detail.cold_until, 'each cold seat must carry its unlock time')
+              assert.ok(detail.reason, 'each cold seat must carry its reason')
+            }
+            assert.equal(groq.requests.length, groqHits, 'all-cold error must not touch groq')
+            assert.equal(nvidia.requests.length, nvidiaHits, 'all-cold error must not touch nvidia')
+          })
+        })
+      })
+    })
+  })
+
   it('strict named-model group answers no_healthy_seat_for_model with cold expiry details', async () => {
     await withMockProvider(() => ({ status: 503, body: { error: { message: 'down' } } }), async (groq) => {
       await withSourceUrls({ groq: groq.url }, async () => {
@@ -599,6 +640,52 @@ describe('cold storage: automatic return on expiry (验收尺 4)', () => {
           }
           assert.equal(runtime.coldStorage.get(key).state, 'COLD', 'a new 3-failure streak re-enters cold storage')
           assert.equal(runtime.coldStorage.get(key).coldUntil - now, DAY_MS)
+        })
+      })
+    })
+  })
+  it('clears an authError recorded during cold storage at expiry so the next call is routed immediately', async () => {
+    let mode = 'fail'
+    await withMockProvider(() => {
+      if (mode === 'fail') return { status: 503, body: { error: { message: 'down' } } }
+      if (mode === 'auth') return { status: 401, body: { error: { message: 'bad key' } } }
+      return { body: okBody('chatcmpl-auth-revived') }
+    }, async (groq) => {
+      await withSourceUrls({ groq: groq.url }, async () => {
+        const config = buildColdTestConfig([{ provider: 'groq', model: TEST_MODELS.groq, priority: 1 }])
+        await withColdRouter(config, async ({ runtime, baseUrl }) => {
+          let now = 2_000_000
+          runtime.coldStorage.now = () => now
+          const key = `groq/${TEST_MODELS.groq}`
+          for (let i = 0; i < 3; i += 1) {
+            const response = await postChat(baseUrl)
+            await response.text()
+          }
+          const entry = runtime.coldStorage.get(key)
+          assert.equal(entry.state, 'COLD')
+          const until = entry.coldUntil
+          assert.equal(groq.requests.length, 3)
+
+          // 📖 冷藏期内探活拿到 401：authError 伴随态写入账本。
+          mode = 'auth'
+          await runtime.probeCandidate({ provider: 'groq', model: TEST_MODELS.groq })
+          assert.equal(runtime.coldStorage.get(key).authError, true, 'probe 401 during cold records authError')
+          assert.equal(runtime.coldStorage.get(key).state, 'COLD')
+          assert.equal(runtime.getModelHealth()[0].state, 'AUTH_ERROR')
+          const hitsWhileCold = groq.requests.length
+          assert.equal(hitsWhileCold, 4)
+
+          // 📖 到期：无需探活先成功，下一发调用即刻被路由到该席。
+          now = until
+          mode = 'ok'
+          const response = await postChat(baseUrl)
+          assert.equal(response.status, 200, 'cold expiry must clear the authError companion state')
+          assert.equal((await response.json()).id, 'chatcmpl-auth-revived')
+          assert.equal(runtime.coldStorage.get(key).state, 'NORMAL')
+          assert.equal(runtime.coldStorage.get(key).authError, false, 'expiry clears authError')
+          assert.equal(runtime.getModelHealth()[0].state, 'NORMAL', 'panel health must return to NORMAL at expiry')
+          assert.equal(runtime.getRoutingCandidates(runtime.getSet()).length, 1, 'expired seat must be routable')
+          assert.equal(groq.requests.length, hitsWhileCold + 1, 'the next call after expiry hits the seat exactly once')
         })
       })
     })

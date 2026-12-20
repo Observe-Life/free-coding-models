@@ -33,7 +33,7 @@ Requires Node.js 18+ and pnpm. The marketing site lives in `website/` (TanStack 
 | `config.js` | Read/write `~/.free-coding-models.json`. |
 | `ping.js` · `ping-loop.js` | Parallel health probing + adaptive cadence. |
 | `probe-cache.js` | 24h cross-surface probe cache. |
-| `router-daemon.js` | The local OpenAI-compatible daemon + failover + circuit breaker. |
+| `router-daemon.js` | The local OpenAI-compatible daemon + failover + cold storage. |
 | `router-dashboard.js` | Web Dashboard + router control surface. |
 | `tool-launchers.js` · `endpoint-installer.js` | Write models into external tools' configs. |
 | `runtime-telemetry.js` · `provider-quota-fetchers.js` | Real-world scores + passive quota headers. |

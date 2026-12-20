@@ -120,6 +120,9 @@ export class ColdStorageStore {
       entry.coldSince = null
       entry.coldUntil = null
       entry.coldReason = null
+      // 📖 归位即一切恢复正常：冷藏期内探活写入的 authError 伴随态一并清除，
+      // 📖 归位后该席立即可路由，不依赖下一次探活先成功。
+      entry.authError = false
       entry.updatedAt = this.now()
       this.dirty = true
       this.scheduleFlush()
