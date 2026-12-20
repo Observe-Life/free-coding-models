@@ -14,6 +14,7 @@ import {
 } from '@tabler/icons-react'
 import styles from './RouterView.module.css'
 import PlaygroundChat from '../playground/PlaygroundChat.jsx'
+import { CrossModelFallbackToggle, crossModelFallbackPutBody } from './CrossModelFallbackToggle.js'
 import { useI18n } from '../../i18n.jsx'
 
 function formatUptime(seconds) {
@@ -330,6 +331,33 @@ export default function RouterView({ onClose, onToast, favorites }) {
     } catch (err) {
       setSaveStatus(SAVE_STATUS_ERROR(err.message || String(err)))
       onToast?.(`Failed to toggle family failover: ${err.message}`, 'error')
+    }
+  }
+
+  // 📖 G3 - cross-model fallback: when ON, after the REQUESTED model's seats
+  // all fail the router may rotate to other models in the set. Default OFF
+  // (strict: exhausting the named model answers no_healthy_seat_for_model).
+  // Per-set toggle, persisted via PUT /sets/:name.
+  const handleToggleCrossModelFallback = async () => {
+    if (!activeSetName) return
+    const next = activeSet?.crossModelFallback === true
+    setSaveStatus(SAVE_STATUS_SAVING)
+    try {
+      const resp = await fetch(`/api/router/sets/${encodeURIComponent(activeSetName)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(crossModelFallbackPutBody(next)),
+      })
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}))
+        throw new Error(err.error || `HTTP ${resp.status}`)
+      }
+      setSaveStatus(SAVE_STATUS_SAVED)
+      onToast?.(`Cross-model fallback ${!next ? 'enabled' : 'disabled'} for ${activeSetName}.`, 'info')
+      await fetchSets()
+    } catch (err) {
+      setSaveStatus(SAVE_STATUS_ERROR(err.message || String(err)))
+      onToast?.(`Failed to toggle cross-model fallback: ${err.message}`, 'error')
     }
   }
 
@@ -753,6 +781,14 @@ export default function RouterView({ onClose, onToast, favorites }) {
                     <IconRoute size={11} />
                     {t('router.familyFailover')}: {activeSet?.familyFailover !== false ? t('common.enabled') : t('common.disabled')}
                   </button>
+                  {/* 📖 G3: 跨模型回退开关，默认不勾选（严格模式）。 */}
+                  <CrossModelFallbackToggle
+                    enabled={activeSet?.crossModelFallback === true}
+                    disabled={saveStatus.kind === 'saving'}
+                    onToggle={handleToggleCrossModelFallback}
+                    label={t('router.crossModelFallback')}
+                    title={t('router.crossModelFallbackHint')}
+                  />
                 </div>
                 <div className={styles.setActions}>
                   <SaveBadge status={saveStatus} />

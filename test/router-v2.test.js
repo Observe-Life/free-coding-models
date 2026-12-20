@@ -169,6 +169,9 @@ function buildRouterV2TestConfig(models, overrides = {}) {
   if (overrides.totalBudgetMs != null) router.failover.totalBudgetMs = overrides.totalBudgetMs
   if (overrides.contentValidation != null) router.failover.contentValidation = overrides.contentValidation
   if (overrides.lastResortModel != null) router.failover.lastResortModel = overrides.lastResortModel
+  // 📖 G3: the raw set entry in this harness never carries crossModelFallback,
+  // so tests inject it post-normalization (the runtime reads the set as-is).
+  if (overrides.crossModelFallback !== undefined) router.sets['test-set'].crossModelFallback = overrides.crossModelFallback
   return {
     telemetry: { enabled: false },
     apiKeys: {
@@ -1283,5 +1286,367 @@ describe('router failover v2 field round-trip', () => {
     })
     assert.ok(router.failover.maxRetries <= 20, 'maxRetries must stay clamped to the documented max')
     assert.equal(router.failover.unknownFutureKnob, 'keep-me')
+  })
+})
+
+// ─── G1: group-chain requests match seats by the requested model name ────────
+
+// 📖 用户拍板的组语义：分组 ← 多个不同名字的模型 ← 同个名字的模型有多个
+// 📖 服务商备用可以轮换。裸模型名请求（spec.kind 'unknown'）必须在组内先匹配
+// 📖 同名席（base 名归一化：相等或以其为后缀），第一梯队非空只取第一梯队；
+// 📖 为空才回退整组池语义。pinned（fcm:@provider/model）语义不变。
+//
+// 📖 Realm-form seat ids（'global:glm-5.3-flash'，生产组里的真实形态）不在静态
+// 📖 sources 目录里，所以测试直接注入 catalog 条目并重跑 refreshRouteState()
+// 📖 清掉 stale 标记——路由主链本身不受影响。
+
+import { modelKey } from '../src/core/router-daemon.js'
+
+const REALM_MODELS = Object.freeze([
+  { provider: 'nvidia', model: 'global:glm-5.3-flash', priority: 1 },
+  { provider: 'groq', model: 'global:deepseek-v4.1-flash', priority: 2 },
+  { provider: 'pollinations', model: 'global:hy4-70b', priority: 3 },
+])
+
+function realmConfig(models = REALM_MODELS, overrides = {}) {
+  return buildRouterV2TestConfig(models.map((m) => ({ ...m })), overrides)
+}
+
+function injectRealmCatalog(runtime, models) {
+  for (const m of models) {
+    runtime.modelCatalog.set(modelKey(m.provider, m.model), {
+      providerKey: m.provider,
+      modelId: m.model,
+      label: m.model,
+      tier: 'free',
+      sweScore: 0,
+      ctx: 128000,
+      routeable: true,
+    })
+  }
+  runtime.refreshRouteState()
+}
+
+async function withThreeProviders(fn) {
+  await withMockProvider(() => ({ body: okBody('chatcmpl-nvidia') }), async (nvidiaProvider) => {
+    await withMockProvider(() => ({ body: okBody('chatcmpl-groq') }), async (groqProvider) => {
+      await withMockProvider(() => ({ body: okBody('chatcmpl-pollinations') }), async (pollinationsProvider) => {
+        const mocks = { nvidia: nvidiaProvider, groq: groqProvider, pollinations: pollinationsProvider }
+        await withSourceUrls({
+          nvidia: nvidiaProvider.url,
+          groq: groqProvider.url,
+          pollinations: pollinationsProvider.url,
+        }, async () => fn(mocks))
+      })
+    })
+  })
+}
+
+test('G1: a bare model name serves the same-name seat and sends the seat full id upstream', async () => {
+  await withThreeProviders(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, REALM_MODELS)
+      const expectedCounts = { nvidia: 0, groq: 0, pollinations: 0 }
+      for (const [requested, provider, fullId, mockId] of [
+        ['deepseek-v4.1-flash', 'groq', 'global:deepseek-v4.1-flash', 'chatcmpl-groq'],
+        ['glm-5.3-flash', 'nvidia', 'global:glm-5.3-flash', 'chatcmpl-nvidia'],
+        ['hy4-70b', 'pollinations', 'global:hy4-70b', 'chatcmpl-pollinations'],
+      ]) {
+        const response = await postChat(baseUrl, { model: requested })
+        assert.equal(response.status, 200, `request for ${requested} must be served`)
+        assert.equal((await response.json()).id, mockId, `request for ${requested} must be served by its own seat`)
+        assert.equal(
+          response.headers.get('x-fcm-v2-model'),
+          `${provider}/${fullId}`,
+          `served seat must match the requested model name for ${requested}`,
+        )
+        expectedCounts[provider] += 1
+        for (const [name, mock] of Object.entries(mocks)) {
+          assert.equal(
+            mock.requests.length,
+            expectedCounts[name],
+            `provider ${name} request count after calling ${requested}`,
+          )
+        }
+        const upstreamBody = mocks[provider].requests.at(-1).body
+        assert.equal(
+          upstreamBody.model,
+          fullId,
+          `upstream must receive the seat full id (${fullId}), not the bare request name`,
+        )
+      }
+    })
+  })
+})
+
+test('G1: a failed same-name seat rotates to the next same-name seat, never across models', async () => {
+  // 📖 组结构：glm 席（不同名，优先级 1）+ deepseek 同名双席（groq p2 / nvidia p3）。
+  await withMockProvider(() => ({ body: okBody('chatcmpl-deepseek-backup') }), async (nvidiaProvider) => {
+    await withMockProvider(() => ({ status: 503, body: { error: { message: 'down' } } }), async (groqProvider) => {
+      await withMockProvider(() => ({ body: okBody('chatcmpl-glm-should-not-run') }), async (pollinationsProvider) => {
+        await withSourceUrls({ nvidia: nvidiaProvider.url, groq: groqProvider.url, pollinations: pollinationsProvider.url }, async () => {
+          const models = [
+            { provider: 'pollinations', model: 'global:glm-5.3-flash', priority: 1 },
+            { provider: 'groq', model: 'global:deepseek-v4.1-flash', priority: 2 },
+            { provider: 'nvidia', model: 'global:deepseek-v4.1-flash', priority: 3 },
+          ]
+          await withRouterV2TestServer(realmConfig(models), async ({ baseUrl, runtime }) => {
+            injectRealmCatalog(runtime, models)
+            const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+            assert.equal(response.status, 200)
+            assert.equal((await response.json()).id, 'chatcmpl-deepseek-backup')
+            assert.equal(
+              response.headers.get('x-fcm-v2-model'),
+              'nvidia/global:deepseek-v4.1-flash',
+              'rotation must stay inside the same-name seat tier',
+            )
+            assert.equal(groqProvider.requests.length, 1, 'the failed same-name seat is attempted first')
+            assert.equal(nvidiaProvider.requests.length, 1, 'the backup same-name seat takes over')
+            assert.equal(
+              pollinationsProvider.requests.length,
+              0,
+              'backup must NOT cross models: the glm seat must never serve a deepseek request',
+            )
+          })
+        })
+      })
+    })
+  })
+})
+
+test('G1: an OPEN breaker on the high-priority same-name seat rotates to the same-name backup seat', async () => {
+  await withMockProvider(() => ({ body: okBody('chatcmpl-deepseek-backup') }), async (nvidiaProvider) => {
+    await withMockProvider(() => ({ body: okBody('chatcmpl-groq-open-skipped') }), async (groqProvider) => {
+      await withMockProvider(() => ({ body: okBody('chatcmpl-glm-should-not-run') }), async (pollinationsProvider) => {
+        await withSourceUrls({ nvidia: nvidiaProvider.url, groq: groqProvider.url, pollinations: pollinationsProvider.url }, async () => {
+          const models = [
+            { provider: 'pollinations', model: 'global:glm-5.3-flash', priority: 1 },
+            { provider: 'groq', model: 'global:deepseek-v4.1-flash', priority: 2 },
+            { provider: 'nvidia', model: 'global:deepseek-v4.1-flash', priority: 3 },
+          ]
+          await withRouterV2TestServer(realmConfig(models), async ({ baseUrl, runtime }) => {
+            injectRealmCatalog(runtime, models)
+            // 📖 Trip the breaker on the priority-2 deepseek seat BEFORE the request.
+            const entry = runtime.breakers.ensure(modelKey('groq', 'global:deepseek-v4.1-flash'), 30_000)
+            entry.state = 'OPEN'
+            entry.openedAt = Date.now()
+            entry.cooldownMs = 60_000
+            const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+            assert.equal(response.status, 200)
+            assert.equal((await response.json()).id, 'chatcmpl-deepseek-backup')
+            assert.equal(
+              response.headers.get('x-fcm-v2-model'),
+              'nvidia/global:deepseek-v4.1-flash',
+              'an OPEN same-name seat must rotate to the same-name lower-priority seat',
+            )
+            assert.equal(groqProvider.requests.length, 0, 'OPEN seat is skipped, not attempted')
+            assert.equal(nvidiaProvider.requests.length, 1)
+            assert.equal(pollinationsProvider.requests.length, 0, 'no cross-model fallback')
+          })
+        })
+      })
+    })
+  })
+})
+
+test('G1: a requested model name that is not in the group falls back to whole-set pool semantics', async () => {
+  await withThreeProviders(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, REALM_MODELS)
+      const response = await postChat(baseUrl, { model: 'not-a-model-in-this-group' })
+      assert.equal(response.status, 200, 'unknown name must fall back to the whole set, not fail')
+      assert.equal((await response.json()).id, 'chatcmpl-nvidia')
+      assert.equal(
+        response.headers.get('x-fcm-v2-model'),
+        'nvidia/global:glm-5.3-flash',
+        'fallback keeps priority-1-first whole-pool semantics',
+      )
+      assert.equal(mocks.nvidia.requests.at(-1).body.model, 'global:glm-5.3-flash')
+    })
+  })
+})
+
+test('G1 regression: fcm and fcm:<set> group calls keep whole-pool priority semantics', async () => {
+  await withThreeProviders(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, REALM_MODELS)
+      for (const model of ['fcm', 'fcm:test-set']) {
+        const response = await postChat(baseUrl, { model })
+        assert.equal(response.status, 200, `group call ${model} must still serve`)
+        assert.equal(
+          response.headers.get('x-fcm-v2-model'),
+          'nvidia/global:glm-5.3-flash',
+          `group call ${model} must keep whole-pool priority-1-first semantics`,
+        )
+      }
+      assert.equal(mocks.groq.requests.length, 0)
+      assert.equal(mocks.pollinations.requests.length, 0)
+    })
+  })
+})
+
+test('G1 regression: pinned fcm:@provider/model still routes to exactly that seat (realm-form id)', async () => {
+  await withThreeProviders(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, REALM_MODELS)
+      const response = await postChat(baseUrl, { model: 'fcm:@groq/global:deepseek-v4.1-flash' })
+      assert.equal(response.status, 200)
+      assert.equal((await response.json()).id, 'chatcmpl-groq')
+      assert.equal(response.headers.get('x-fcm-v2-model'), 'groq/global:deepseek-v4.1-flash')
+      assert.equal(mocks.nvidia.requests.length, 0, 'pinned must not touch other seats')
+      assert.equal(mocks.pollinations.requests.length, 0, 'pinned must not touch other seats')
+      assert.equal(mocks.groq.requests.at(-1).body.model, 'global:deepseek-v4.1-flash')
+    })
+  })
+})
+
+describe('G1 seat-name matching helper', () => {
+  it('matches exact ids, realm-prefix and org-prefix base names', async () => {
+    const { seatMatchesRequestedName } = await import('../src/core/router-daemon.js')
+    assert.equal(seatMatchesRequestedName('global:glm-5.3-flash', 'glm-5.3-flash'), true, 'realm prefix')
+    assert.equal(seatMatchesRequestedName('openai/gpt-oss-120b', 'gpt-oss-120b'), true, 'org prefix')
+    assert.equal(seatMatchesRequestedName('global:glm-5.3-flash', 'global:glm-5.3-flash'), true, 'exact id')
+    assert.equal(seatMatchesRequestedName('glm-5.3-flash', 'glm-5.3-flash'), true, 'bare seat id')
+  })
+
+  it('does not match across different model names or mid-token fragments', async () => {
+    const { seatMatchesRequestedName } = await import('../src/core/router-daemon.js')
+    assert.equal(seatMatchesRequestedName('global:glm-5.3-flash', 'deepseek-v4.1-flash'), false)
+    assert.equal(seatMatchesRequestedName('global:deepseek-v4.1-flash', 'v4.1-flash'), false, 'no mid-token suffix match')
+    assert.equal(seatMatchesRequestedName('z-ai/glm-5.3-flash', 'flash'), false, 'no mid-token suffix match')
+    assert.equal(seatMatchesRequestedName('', 'glm-5.3-flash'), false)
+    assert.equal(seatMatchesRequestedName('global:glm-5.3-flash', ''), false)
+    assert.equal(seatMatchesRequestedName(null, 'glm-5.3-flash'), false)
+  })
+})
+
+// ─── G3: cross-model fallback switch (crossModelFallback，默认严格) ───────────
+
+// 📖 组结构：glm 席（pollinations p1，不同名）+ deepseek 同名双席（groq p2 /
+// 📖 nvidia p3）。deepseek 双席全部 503 时：
+// 📖   - 默认（不传字段）与显式 false → 严格：503 no_healthy_seat_for_model，
+// 📖     绝不轮换到 glm 席；
+// 📖   - 显式 true → 回退组内其他模型席（池语义），glm 席可服务。
+
+const G3_MODELS = Object.freeze([
+  { provider: 'pollinations', model: 'global:glm-5.3-flash', priority: 1 },
+  { provider: 'groq', model: 'global:deepseek-v4.1-flash', priority: 2 },
+  { provider: 'nvidia', model: 'global:deepseek-v4.1-flash', priority: 3 },
+])
+
+async function withG3DeepseekDown(fn) {
+  await withMockProvider(() => ({ status: 503, body: { error: { message: 'deepseek seat down' } } }), async (nvidiaProvider) => {
+    await withMockProvider(() => ({ status: 503, body: { error: { message: 'deepseek seat down' } } }), async (groqProvider) => {
+      await withMockProvider(() => ({ body: okBody('chatcmpl-glm') }), async (pollinationsProvider) => {
+        const mocks = { nvidia: nvidiaProvider, groq: groqProvider, pollinations: pollinationsProvider }
+        await withSourceUrls({
+          nvidia: nvidiaProvider.url,
+          groq: groqProvider.url,
+          pollinations: pollinationsProvider.url,
+        }, async () => fn(mocks))
+      })
+    })
+  })
+}
+
+test('G3: default (field absent) is strict — exhausted named model returns no_healthy_seat_for_model', async () => {
+  await withG3DeepseekDown(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(G3_MODELS), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, G3_MODELS)
+      const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+      assert.equal(response.status, 503)
+      const payload = await response.json()
+      assert.equal(payload.error?.code, 'no_healthy_seat_for_model')
+      assert.ok(
+        String(payload.error?.message || '').includes('deepseek-v4.1-flash'),
+        `error must name the requested model: ${payload.error?.message}`,
+      )
+      assert.equal(mocks.pollinations.requests.length, 0, 'strict mode must NEVER rotate to another model')
+      const historyResp = await fetch(`${baseUrl}/api/router-v2/history?limit=1`)
+      const entry = (await historyResp.json()).entries[0]
+      assert.ok(
+        entry.attempts.every((a) => a.model.endsWith('deepseek-v4.1-flash')),
+        `trace must show only same-name seat attempts: ${JSON.stringify(entry.attempts)}`,
+      )
+      assert.ok(
+        runtime.recentTraces[0]?.skipped.some((s) => s.reason === 'name_mismatch'),
+        'strict mode must record name_mismatch skips for the other-model seats',
+      )
+    })
+  })
+})
+
+test('G3: explicit crossModelFallback:false behaves like the strict default', async () => {
+  await withG3DeepseekDown(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(G3_MODELS, { crossModelFallback: false }), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, G3_MODELS)
+      const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+      assert.equal(response.status, 503)
+      const payload = await response.json()
+      assert.equal(payload.error?.code, 'no_healthy_seat_for_model')
+      assert.equal(mocks.pollinations.requests.length, 0)
+    })
+  })
+})
+
+test('G3: crossModelFallback:true restores pool fallback after the named tier fails', async () => {
+  await withG3DeepseekDown(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(G3_MODELS, { crossModelFallback: true }), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, G3_MODELS)
+      const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+      assert.equal(response.status, 200)
+      assert.equal((await response.json()).id, 'chatcmpl-glm')
+      assert.equal(
+        response.headers.get('x-fcm-v2-model'),
+        'pollinations/global:glm-5.3-flash',
+        'fallback mode must rotate to another model AFTER the named tier',
+      )
+      assert.equal(mocks.groq.requests.length, 1, 'named tier is tried first')
+      assert.equal(mocks.nvidia.requests.length, 1, 'named tier is tried first')
+      assert.equal(mocks.pollinations.requests.length, 1)
+    })
+  })
+})
+
+test('G3 config: normalizeRouterConfig defaults crossModelFallback to strict false; only boolean true enables it', () => {
+  const router = normalizeRouterConfig({
+    sets: {
+      absent: { name: 'absent', models: [] },
+      explicitTrue: { name: 'explicitTrue', models: [], crossModelFallback: true },
+      explicitFalse: { name: 'explicitFalse', models: [], crossModelFallback: false },
+      garbage: { name: 'garbage', models: [], crossModelFallback: 'yes' },
+    },
+  })
+  assert.equal(router.sets.absent.crossModelFallback, false, 'missing field = strict')
+  assert.equal(router.sets.explicitTrue.crossModelFallback, true)
+  assert.equal(router.sets.explicitFalse.crossModelFallback, false)
+  assert.equal(router.sets.garbage.crossModelFallback, false, 'non-boolean must not enable fallback')
+})
+
+test('G3 API: POST /sets and PUT /sets/:name accept, validate and echo crossModelFallback', async () => {
+  await withRouterV2TestServer(realmConfig(), async ({ baseUrl }) => {
+    const jsonHeaders = { 'content-type': 'application/json' }
+    // 📖 POST without the field → strict default false.
+    let resp = await fetch(`${baseUrl}/sets`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ name: 'g3-set', models: [{ provider: 'groq', model: 'openai/gpt-oss-120b', priority: 1 }] }),
+    })
+    assert.equal(resp.status, 201)
+    let set = (await resp.json()).set
+    assert.equal(set.crossModelFallback, false, 'created set without the field defaults to strict')
+
+    resp = await fetch(`${baseUrl}/sets/g3-set`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ crossModelFallback: true }) })
+    assert.equal(resp.status, 200)
+    set = (await resp.json()).set
+    assert.equal(set.crossModelFallback, true)
+
+    resp = await fetch(`${baseUrl}/sets/g3-set`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ crossModelFallback: false }) })
+    set = (await resp.json()).set
+    assert.equal(set.crossModelFallback, false)
+
+    resp = await fetch(`${baseUrl}/sets/g3-set`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ crossModelFallback: 'yes' }) })
+    set = (await resp.json()).set
+    assert.equal(set.crossModelFallback, false, 'non-boolean must not enable fallback')
   })
 })

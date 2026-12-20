@@ -220,6 +220,17 @@ export function modelKey(provider, model) {
   return `${provider}/${model}`
 }
 
+// 📖 G1 组链按请求模型名匹配席位：席 id 的 base 名与请求名相等，或请求名是
+// 📖 席 id 以分隔符（realm `:` 前缀 / org `/` 前缀）为界的后缀。边界感知的
+// 📖 后缀匹配防止误命中中间片段（如 'flash' 不应命中 'z-ai/glm-5.3-flash'）。
+export function seatMatchesRequestedName(seatModelId, requestedName) {
+  const seat = typeof seatModelId === 'string' ? seatModelId.trim() : ''
+  const name = typeof requestedName === 'string' ? requestedName.trim() : ''
+  if (!seat || !name) return false
+  if (seat === name) return true
+  return seat.endsWith(`:${name}`) || seat.endsWith(`/${name}`)
+}
+
 // 📖 parseJsonResult is still local - it returns {ok, value/error} which is different from safeJsonParse
 export function parseJsonResult(raw) {
   try {
@@ -1820,10 +1831,28 @@ export class RouterRuntime {
   // 📖 Circuit-breaker safety is preserved: CLOSED (healthy) models always come
   // 📖 before HALF_OPEN (probing after cooldown) models, so a recovering model
   // 📖 never pre-empts a known-good one.
-  getRoutingCandidates(set, { trace = null, blockedProviders = null } = {}) {
+  getRoutingCandidates(set, { trace = null, blockedProviders = null, requestedModelName = null, crossModelFallback = false } = {}) {
     const scored = this.scoreCandidates(set)
+    // 📖 G1 组链按请求模型名匹配席位（用户拍板的组语义：分组 ← 多个不同名字的
+    // 📖 模型 ← 同个名字的模型有多个服务商备用可以轮换）：请求点名某个模型名时，
+    // 📖 base 名与请求名相等的席构成第一梯队；第一梯队非空时候选仅取第一梯队
+    // 📖（同名席跨服务商轮换，顺序仍按 priority → 熔断态 → 评分）；为空（请求
+    // 📖 模型名不在组内）才回退整组池语义。被排除的席以 name_mismatch 记入
+    // 📖 decision trace 的 skipped，保证点名偏差仍可诊断。
+    // 📖 G3 跨模型回退开关：crossModelFallback=false（默认，严格）时第一梯队
+    // 📖 就是全部候选，耗尽即报 no_healthy_seat_for_model；=true 时组内其他
+    // 📖 模型席排在第一梯队之后作为回退（点名席优先，其余按既有排序）。
+    const nameTier = requestedModelName
+      ? scored.filter((candidate) => seatMatchesRequestedName(candidate.model, requestedModelName))
+      : []
+    const tierKeys = nameTier.length > 0 ? new Set(nameTier.map((candidate) => candidate.key)) : null
+    const strictTier = Boolean(tierKeys) && crossModelFallback !== true
     const usable = []
     for (const candidate of scored) {
+      if (strictTier && !tierKeys.has(candidate.key)) {
+        traceSkip(trace, candidate.key, 'name_mismatch')
+        continue
+      }
       if (blockedProviders?.has(candidate.provider)) {
         traceSkip(trace, candidate.key, 'provider_blocked')
         continue
@@ -1875,7 +1904,17 @@ export class RouterRuntime {
       // higher score first
       return b.score - a.score
     }
-    return usable.sort(comparator)
+    usable.sort(comparator)
+    if (strictTier) return usable
+    if (tierKeys) {
+      // 📖 G3 fallback mode: the named tier stays first, the rest of the pool
+      // follows in the same priority/circuit/score order.
+      return [
+        ...usable.filter((candidate) => tierKeys.has(candidate.key)),
+        ...usable.filter((candidate) => !tierKeys.has(candidate.key)),
+      ]
+    }
+    return usable
   }
 
   // 📖 getRoutingOrder - slim projection of getRoutingCandidates for the /stats
@@ -2847,6 +2886,12 @@ export class RouterRuntime {
     this.activeRequests.set(requestId, activeReq)
     try {
       let candidates
+      // 📖 G1/G3: bare model name (spec.kind 'unknown') rides the group chain;
+      // crossModelFallback (default false = strict) decides whether the chain
+      // may continue with OTHER models once the named tier is exhausted.
+      let crossModelFallback = false
+      let nameTierExists = false
+      let requestedModelName = null
       if (pinned) {
         // 📖 Pinned tests deliberately bypass availability pre-skips (circuit
         // OPEN, quota pause): the point is a genuine attempt that feeds real
@@ -2859,10 +2904,27 @@ export class RouterRuntime {
         }
         candidates = [resolved.candidate]
       } else {
-        candidates = this.getRoutingCandidates(set, { trace })
+        // 📖 G1: a bare model name (spec.kind 'unknown', e.g. 'deepseek-v4.1-
+        // flash') rides the group chain but must first match same-name seats;
+        // 'fcm' / 'fcm:<set>' carry no model name and keep whole-pool semantics.
+        // 📖 G3: set.crossModelFallback (default false = strict) gates whether
+        // the chain may rotate to other models after the named tier.
+        requestedModelName = spec.kind === 'unknown' ? body.model.trim() : null
+        crossModelFallback = set.crossModelFallback === true
+        nameTierExists = requestedModelName
+          ? (set.models || []).some((entry) => seatMatchesRequestedName(entry.model, requestedModelName))
+          : false
+        candidates = this.getRoutingCandidates(set, { trace, requestedModelName, crossModelFallback })
       }
 
       if (candidates.length === 0) {
+        // 📖 G3: strict mode + a named model whose seats are all pre-skipped
+        // (circuit OPEN, quota paused, ...) is "no healthy seat for the model",
+        // not the generic set-wide unavailability.
+        if (nameTierExists && !crossModelFallback) {
+          this.sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName)
+          return
+        }
         this.sendAllModelsUnavailable(res, trace, set, requestId, protocol)
         return
       }
@@ -2971,7 +3033,13 @@ export class RouterRuntime {
         }
       }
 
-      this.sendAllModelsFailed(res, trace, set, requestId, protocol, { tried, failedKinds, stream })
+      // 📖 G3: strict mode + exhausted named tier answers with the specific
+      // per-model error instead of the generic all-routed-models-failed one.
+      if (nameTierExists && !crossModelFallback) {
+        this.sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName)
+      } else {
+        this.sendAllModelsFailed(res, trace, set, requestId, protocol, { tried, failedKinds, stream })
+      }
     } finally {
       this.inFlight -= 1
       this.activeRequests.delete(requestId)
@@ -3024,6 +3092,20 @@ export class RouterRuntime {
       properties: { set_name: set.name, models_tried: [], quota_exhausted_count: quotaExhausted.length },
     })
     finishTrace(trace, { outcome: 'all_failed', wallMs: Date.now() - new Date(trace.at).getTime() })
+  }
+
+  // 📖 G3: strict mode exhaustion for a NAMED model — the group contains the
+  // model but none of its seats are healthy (or all attempts failed) and
+  // cross-model rotation is disabled, so the client must see WHICH model is
+  // out instead of the generic all-routed-models-failed message.
+  sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName) {
+    this.sendProtocolError(res, protocol, 503,
+      `No healthy seat for model '${requestedModelName}' in set '${set?.name || 'unknown'}' (cross-model fallback disabled)`,
+      requestId,
+      {
+        code: 'no_healthy_seat_for_model',
+        payload: { set: set?.name || null, requested_model: requestedModelName, models_tried: [] },
+      })
   }
 
   sendAllModelsFailed(res, trace, set, requestId, protocol, { tried, failedKinds, stream }) {
@@ -3680,6 +3762,9 @@ export class RouterRuntime {
             name,
             models: Array.isArray(body.models) ? body.models : [],
             created: nowIso(),
+            // 📖 G3: optional per-set cross-model fallback switch; normalize
+            // RouterConfig is the single validation point (boolean-or-strict).
+            crossModelFallback: body.crossModelFallback,
           },
         },
       })

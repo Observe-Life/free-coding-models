@@ -470,6 +470,13 @@ function normalizeRouterSets(sets) {
       // retries the SAME model family on another provider before falling back
       // to plain set order. See src/core/model-family.js.
       familyFailover: rawSet.familyFailover !== false,
+      // 📖 crossModelFallback (G3): when true, after the REQUESTED model's
+      // same-name seats are exhausted the router may rotate to OTHER models in
+      // the set (old whole-pool semantics). Default false = strict: the named
+      // model's seats are the only candidates; exhausting them answers
+      // 503 no_healthy_seat_for_model. Only a real boolean `true` enables it —
+      // a missing field, false, or any non-boolean garbage stays strict.
+      crossModelFallback: rawSet.crossModelFallback === true,
     }
   }
   return normalized
