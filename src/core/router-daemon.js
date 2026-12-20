@@ -102,6 +102,18 @@ import {
   translateOpenAIToAnthropicResponse,
 } from './router-v2/anthropic-compat.js'
 import { parseFcmModel } from './router-v2/constants.js'
+// 📖 Gemini native protocol passthrough (/v1beta/* + /upload/*): forwarding
+// engine lives in router-v2/gemini-native.js; the daemon only wires route
+// dispatch (handleHttp) and probe scheduling (probeCandidate).
+import {
+  handleGeminiNativePassthrough,
+  isGeminiNativePath,
+  probeGeminiNativeModel,
+  resolveGeminiUpstreamOrigin,
+} from './router-v2/gemini-native.js'
+// 📖 S2 fix: single shared retryable-status table (the daemon and the Gemini
+// native passthrough import the same module instead of two drifting mirrors).
+import { RETRYABLE_STATUS_CODES } from './router-v2/retry-status-codes.js'
 // 📖 Issue #209: provider billing notices embedded in a 200 completion are a
 // failure, not an answer. Same detector as the probe path (issue #190).
 import { detectProviderErrorContent, detectProviderErrorContentInPayload, PROVIDER_ERROR_CODES } from './provider-error-content.js'
@@ -178,7 +190,9 @@ export const MAX_PROBE_WINDOW = 20
 const TOKEN_FLUSH_INTERVAL_MS = 60000
 const CONFIG_RELOAD_INTERVAL_MS = 10000
 export const STATS_RETENTION_DAYS = 90
-export const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504, 529])
+// 📖 S2 fix: the canonical table now lives in router-v2/retry-status-codes.js;
+// re-exported here so existing importers of the daemon API keep working.
+export { RETRYABLE_STATUS_CODES }
 export const AUTH_STATUS_CODES = new Set([401, 403])
 const RATE_LIMIT_HEADER_NAMES = [
   'retry-after',
@@ -573,6 +587,7 @@ export function getWebConfigPayload(runtime) {
   return {
     providers,
     totalModels: MODELS.length,
+    settings: runtime.config?.settings || {},
     prePrompt: {
       enabled: router.prePrompt?.enabled === true,
       text: router.prePrompt?.text || '',
@@ -2056,6 +2071,33 @@ export class RouterRuntime {
     const providerUrl = resolveProviderUrl(candidate.provider)
     if (!providerUrl) {
       this.markAuthError(key, 'provider URL unresolvable')
+      return
+    }
+    // 📖 Gemini native probe (free tier): GET /v1beta/models/<model> with the
+    // googleai key — consumes no generation quota, unlike the OpenAI-compat
+    // chat-completion ping. Results are booked exactly like real calls
+    // (markSuccess / markAuthError / markFailure + probe window).
+    if (candidate.provider === 'googleai') {
+      const nativeStarted = performance.now()
+      const result = await probeGeminiNativeModel({
+        modelId: candidate.model,
+        apiKey,
+        upstreamOrigin: resolveGeminiUpstreamOrigin(),
+        timeoutMs: 10000,
+      })
+      const latencyMs = Math.round(performance.now() - nativeStarted)
+      if (result.ok) {
+        this.markSuccess(key)
+        this.recordProbeResult(key, { ok: true, latencyMs, code: result.code })
+        this.logger.info(`Probe ok ${key} - ${latencyMs}ms (gemini-native)`)
+      } else if (result.code != null && AUTH_STATUS_CODES.has(result.code)) {
+        this.markAuthError(key, `HTTP ${result.code}`)
+        this.recordProbeResult(key, { ok: false, latencyMs, code: result.code })
+      } else if (result.code == null || RETRYABLE_STATUS_CODES.has(result.code)) {
+        this.markFailure(key, result.detail || `HTTP ${result.code}`, result.code)
+      } else {
+        this.recordProbeResult(key, { ok: false, latencyMs, code: result.code })
+      }
       return
     }
     const controller = new AbortController()
@@ -3652,6 +3694,19 @@ export class RouterRuntime {
     }
     const url = new URL(req.url, `http://localhost:${this.port}`)
     try {
+      // 📖 Gemini native protocol passthrough: /v1beta/* and /upload/* are
+      // forwarded 1:1 to generativelanguage.googleapis.com (both directions
+      // streamed) and booked into the same breaker/history ledgers as the
+      // OpenAI-compat chain. Admission matches /v1/*: the Host-header guard
+      // above already ran, plus the same optional shared-token check.
+      if (isGeminiNativePath(url.pathname)) {
+        if (!isAuthorizedForV1(req)) {
+          sendError(res, 401, 'Missing or invalid router token', 'invalid_request_error', 'invalid_api_key', requestId)
+          return
+        }
+        await handleGeminiNativePassthrough({ req, res, url, runtime: this, requestId })
+        return
+      }
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(res, 200, this.statusPayload(), { 'x-request-id': requestId })
         return
