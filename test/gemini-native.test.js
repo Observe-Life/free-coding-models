@@ -141,6 +141,15 @@ describe('Task A: Node 26 base image', () => {
     assert.doesNotMatch(workflow, /node-version: '20'/)
   })
 
+  it('Dockerfile installs corepack via npm before corepack enable (node 26 no longer ships it)', () => {
+    const dockerfile = readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8')
+    const npmInstallIdx = dockerfile.indexOf('npm install -g corepack')
+    const enableIdx = dockerfile.indexOf('corepack enable')
+    assert.notEqual(npmInstallIdx, -1, 'Dockerfile missing `npm install -g corepack`')
+    assert.notEqual(enableIdx, -1, 'Dockerfile missing `corepack enable`')
+    assert.ok(npmInstallIdx < enableIdx, '`npm install -g corepack` must appear before `corepack enable`')
+  })
+
   it('docker-entrypoint.sh has no node-version-specific logic needing adaptation', () => {
     const script = readFileSync(join(REPO_ROOT, 'docker-entrypoint.sh'), 'utf8')
     assert.doesNotMatch(script, /node:20|node:26|NODE_VERSION|nodejs/)
