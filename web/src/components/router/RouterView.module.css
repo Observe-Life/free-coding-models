@@ -350,8 +350,7 @@
 }
 
 .circuitClosed { background: rgba(0, 200, 100, 0.15); color: #00c864; }
-.circuitOpen { background: rgba(220, 53, 69, 0.15); color: #dc3545; }
-.circuitHalfOpen { background: rgba(255, 193, 7, 0.15); color: #ffc107; }
+.circuitCold { background: rgba(37, 99, 235, 0.15); color: #2563eb; }
 .circuitAuth { background: rgba(255, 140, 0, 0.15); color: #ff8c00; }
 .circuitUnknown { background: rgba(128, 128, 128, 0.15); color: #888; }
 

@@ -48,10 +48,7 @@ function buildRouterTestConfig(models, overrides = {}) {
       requestTimeoutMs: overrides.requestTimeoutMs ?? 1000,
       streamStallTimeoutMs: overrides.streamStallTimeoutMs ?? 200,
     },
-    circuitBreaker: {
-      ...DEFAULT_ROUTER_SETTINGS.circuitBreaker,
-      failureThreshold: 1,
-    },
+    coldStorage: { ...DEFAULT_ROUTER_SETTINGS.coldStorage },
   })
   return {
     telemetry: { enabled: false },
@@ -609,7 +606,7 @@ function buildCustomProviderRouterConfig(setName, models) {
     activeSet: setName,
     sets: { [setName]: { name: setName, created: '2026-04-23T00:00:00.000Z', models } },
     failover: { ...DEFAULT_ROUTER_SETTINGS.failover, maxRetries: models.length, requestTimeoutMs: 1000, streamStallTimeoutMs: 200 },
-    circuitBreaker: { ...DEFAULT_ROUTER_SETTINGS.circuitBreaker, failureThreshold: 1 },
+    coldStorage: { ...DEFAULT_ROUTER_SETTINGS.coldStorage },
   })
 }
 
@@ -986,10 +983,10 @@ describe('B1-R: lone surrogates never break routing or damage health', () => {
           assert.ok(modelHeader.includes('%EF%BF%BD'), 'lone surrogate must surface as the U+FFFD escape')
           assertPrintableAsciiHeader(response, 'x-fcm-v2-decision')
           assert.equal(mock.requests.length, 1, 'the call must reach the real mock upstream')
-          const breaker = runtime.breakers.get('工作助手/m\uD800x')
-          assert.ok(breaker, 'breaker entry must exist for the served model')
+          const breaker = runtime.coldStorage.get('工作助手/m\uD800x')
+          assert.ok(breaker, 'cold-storage entry must exist for the served model')
           assert.equal(breaker.consecutiveFailures, 0, 'a local header bug must never damage upstream health')
-          assert.equal(breaker.state, 'CLOSED')
+          assert.equal(breaker.state, 'NORMAL')
           assert.equal(runtime.requestLog.length, 1, 'requestLog must not double-record')
           assert.equal(runtime.requestLog[0].status, 200)
         })
@@ -1014,8 +1011,8 @@ describe('B1-R: lone surrogates never break routing or damage health', () => {
           assert.equal(response.status, 200, `expected 200, got ${response.status}: ${text}`)
           assertPrintableAsciiHeader(response, 'x-fcm-router-model')
           assert.equal(mock.requests.length, 1)
-          const breaker = runtime.breakers.get('p\uD800/m-cn')
-          assert.ok(breaker, 'breaker entry must exist for the served model')
+          const breaker = runtime.coldStorage.get('p\uD800/m-cn')
+          assert.ok(breaker, 'cold-storage entry must exist for the served model')
           assert.equal(breaker.consecutiveFailures, 0)
           assert.equal(runtime.requestLog.length, 1)
           assert.equal(runtime.requestLog[0].status, 200)

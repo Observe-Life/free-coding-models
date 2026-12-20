@@ -44,22 +44,29 @@ function formatNumber(n) {
   return String(n)
 }
 
-// 📖 Friendly labels for the circuit breaker states. The raw names
-// 📖 (CLOSED/OPEN/HALF_OPEN/AUTH_ERROR) are jargon — translate them
-// 📖 to words a normal developer can scan in <1 second.
+// 📖 Friendly labels for the two-state health model (NORMAL / COLD) plus the
+// 📖 derived error flags. Cold seats show reason + unlock time in the badge.
 const CIRCUIT_STATE_LABELS = {
-  CLOSED:     { labelKey: 'router.circuit.healthy',    cls: 'circuitClosed' },
-  OPEN:       { labelKey: 'router.circuit.down',       cls: 'circuitOpen' },
-  HALF_OPEN:  { labelKey: 'router.circuit.recovering', cls: 'circuitHalfOpen' },
+  NORMAL:     { labelKey: 'router.cold.normal',        cls: 'circuitClosed' },
+  COLD:       { labelKey: 'router.cold.active',        cls: 'circuitCold' },
   AUTH_ERROR: { labelKey: 'router.circuit.authError',  cls: 'circuitAuth' },
   STALE:      { labelKey: 'router.circuit.deprecated', cls: 'circuitUnknown' },
   UNSUPPORTED:{ labelKey: 'router.circuit.unsupported',cls: 'circuitUnknown' },
   UNKNOWN:    { labelKey: 'router.circuit.unknown',    cls: 'circuitUnknown' },
 }
 
-function CircuitBadge({ state }) {
+function CircuitBadge({ state, coldReason = null, coldUntil = null }) {
   const { t } = useI18n()
   const entry = CIRCUIT_STATE_LABELS[state] || CIRCUIT_STATE_LABELS.UNKNOWN
+  if (state === 'COLD') {
+    const untilMs = Date.parse(coldUntil)
+    const until = Number.isFinite(untilMs) ? new Date(untilMs).toLocaleTimeString() : '-'
+    return (
+      <span className={`${styles.circuitBadge} ${styles[entry.cls]}`}>
+        {t('router.cold.detail', { reason: coldReason || '-', until })}
+      </span>
+    )
+  }
   return <span className={`${styles.circuitBadge} ${styles[entry.cls]}`}>{t(entry.labelKey)}</span>
 }
 
@@ -593,7 +600,7 @@ export default function RouterView({ onClose, onToast, favorites }) {
   const modelKeyInSet = (provider, model) => localModels.some((m) => m.provider === provider && m.model === model)
 
   const running = status?.ok
-  const circuitBreakers = stats?.circuitBreakers || {}
+  const coldStorageEntries = stats?.coldStorageEntries || {}
   const requestLog = stats?.requestLog || []
   const activeRequests = status?.activeRequests || []
 
@@ -878,7 +885,7 @@ export default function RouterView({ onClose, onToast, favorites }) {
                   <div className={styles.setList} onDragLeave={handleDragLeave}>
                   {localModels.map((m, idx) => {
                     const key = `${m.provider}/${m.model}`
-                    const cb = circuitBreakers[key] || {}
+                    const cb = coldStorageEntries[key] || {}
                     // 📖 Per-model AI Latency from the latest probe. `bm` is the
                     // 📖 raw benchmark result; `bmLoading` is true while it runs.
                     const bmEntry = benchmarkByKey.get(key)
@@ -915,7 +922,11 @@ export default function RouterView({ onClose, onToast, favorites }) {
                         </span>
                         <span className={styles.setKey}>{key}</span>
                         {m.tier && <span className={styles.setTier}>{m.tier}</span>}
-                        <CircuitBadge state={cb.state || m.state} />
+                        <CircuitBadge
+                          state={cb.state || m.state}
+                          coldReason={cb.coldReason || cb.lastError || null}
+                          coldUntil={cb.coldUntil || null}
+                        />
                         {/* 📖 AI Latency — populated by "Probe all". Shows a spinner
                             while benchmarking, the latency+TPS once done, or a dim
                             placeholder before the first probe. */}

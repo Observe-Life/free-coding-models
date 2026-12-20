@@ -2,8 +2,8 @@
  * @file RouterV2View.jsx
  * @description Web dashboard page for the Smart Model Router v2 (BETA).
  *
- * 📖 Shows what the v1 router page could not: live breaker states including
- * DEGRADED and QUOTA_PAUSED (with expiry), the per-request fallback chain
+ * 📖 Shows what the v1 router page could not: live seat states including
+ * COLD (with reason + unlock time) and QUOTA_PAUSED (with expiry), the per-request fallback chain
  * (each attempt with its status/error plus every skipped model and the skip
  * reason), and a "test via router" action per
  * model that sends a REAL pinned request through the daemon's full chain
@@ -43,10 +43,8 @@ function formatMs(ms) {
 }
 
 const STATE_CLASS = {
-  CLOSED: 'stateUp',
-  DEGRADED: 'stateDegraded',
-  HALF_OPEN: 'stateHalfOpen',
-  OPEN: 'stateOpen',
+  NORMAL: 'stateUp',
+  COLD: 'stateCold',
   AUTH_ERROR: 'stateAuth',
   QUOTA_PAUSED: 'stateQuota',
   STALE: 'stateStale',
@@ -54,10 +52,8 @@ const STATE_CLASS = {
 }
 
 const STATE_LABEL = {
-  CLOSED: 'dashboard.working',
-  DEGRADED: 'router.circuit.degraded',
-  HALF_OPEN: 'router.circuit.probing',
-  OPEN: 'router.circuit.down',
+  NORMAL: 'router.cold.normal',
+  COLD: 'router.cold.active',
   AUTH_ERROR: 'router.circuit.authError',
   QUOTA_PAUSED: 'router.circuit.quotaPaused',
   STALE: 'router.circuit.deprecated',
@@ -87,6 +83,13 @@ export default function RouterV2View({ onClose, onToast }) {
     const list = Array.isArray(stats?.models) ? stats.models : []
     return new Map(list.map((m) => [m.key, m]))
   }, [stats])
+  const displayRows = useMemo(() => {
+    const orderedKeys = new Set(routingOrder.map((entry) => entry.key))
+    const extra = (Array.isArray(stats?.models) ? stats.models : [])
+      .filter((model) => !orderedKeys.has(model.key))
+      .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
+    return [...routingOrder, ...extra]
+  }, [routingOrder, stats])
   const historyEntries = useMemo(() => (Array.isArray(history?.entries) ? history.entries : []), [history])
   const stateCounts = stats?.modelStates || {}
 
@@ -176,9 +179,8 @@ export default function RouterV2View({ onClose, onToast }) {
             <div className={styles.card}>
               <span className={styles.cardLabel}>{t('router.v2.chainHealth')}</span>
               <span className={styles.cardValue}>
-                <span className={styles.stateUp}>{t('router.v2.up', { count: stateCounts.CLOSED ?? 0 })}</span>{' '}
-                <span className={styles.stateDegraded}>{t('router.v2.degraded', { count: stateCounts.DEGRADED ?? 0 })}</span>{' '}
-                <span className={styles.stateOpen}>{t('router.v2.open', { count: stateCounts.OPEN ?? 0 })}</span>
+                <span className={styles.stateUp}>{t('router.v2.normal', { count: stateCounts.NORMAL ?? 0 })}</span>{' '}
+                <span className={styles.stateCold}>{t('router.v2.cold', { count: stateCounts.COLD ?? 0 })}</span>
               </span>
             </div>
             <div className={styles.card}>
@@ -204,21 +206,29 @@ export default function RouterV2View({ onClose, onToast }) {
                 </tr>
               </thead>
               <tbody>
-                {routingOrder.length === 0 && (
+                {displayRows.length === 0 && (
                   <tr><td colSpan={6} className={styles.empty}>{t('router.v2.emptyCandidates')}</td></tr>
                 )}
-                {routingOrder.map((entry, i) => {
+                {displayRows.map((entry, i) => {
                   const health = models.get(entry.key) || {}
                   const state = health.state || entry.state || 'UNKNOWN'
                   const test = testResults[entry.key]
                   return (
-                    <tr key={entry.key} className={i === 0 ? styles.primaryRow : ''}>
-                      <td>{i === 0 ? '▶' : ''} {entry.priority ?? i + 1}</td>
+                    <tr key={entry.key} className={i === 0 && routingOrder.length > 0 ? styles.primaryRow : ''}>
+                      <td>{i === 0 && routingOrder.length > 0 ? '▶' : ''} {entry.priority ?? i + 1}</td>
                       <td className={styles.modelCell}>{entry.key}</td>
                       <td>
                         <span className={styles[STATE_CLASS[state]] || styles.stateUnknown}>
                           {STATE_LABEL[state] ? t(STATE_LABEL[state]) : state}
                         </span>
+                        {state === 'COLD' && (
+                          <span className={styles.pauseUntil}>
+                            {t('router.cold.detail', {
+                              reason: health.cold_reason || health.last_error || '-',
+                              until: formatClock(health.cold_until),
+                            })}
+                          </span>
+                        )}
                         {health.quota_paused_until && (
                           <span className={styles.pauseUntil}> until {formatClock(health.quota_paused_until)}</span>
                         )}
@@ -295,7 +305,7 @@ export default function RouterV2View({ onClose, onToast }) {
                                         <code>{a.model}</code>
                                         {a.status != null && ` status ${a.status}`}
                                         {a.latency_ms != null && ` · ${formatMs(a.latency_ms)}`}
-                                        {a.error && <span className={styles.stateOpen}> · {a.error}</span>}
+                                        {a.error && <span className={styles.stateAuth}> · {a.error}</span>}
                                       </li>
                                     ))}
                                   </ol>

@@ -236,9 +236,7 @@
 }
 
 .stateUp { color: #2ea45f; font-weight: 700; }
-.stateDegraded { color: #d97706; font-weight: 700; }
-.stateHalfOpen { color: #d97706; }
-.stateOpen { color: #dc4444; font-weight: 700; }
+.stateCold { color: #2563eb; font-weight: 700; }
 .stateAuth { color: #dc4444; }
 .stateQuota { color: #d97706; font-weight: 700; }
 .stateStale { color: var(--color-text-dim); }

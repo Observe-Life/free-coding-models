@@ -28,7 +28,7 @@ import { DEFAULT_ROUTER_SETTINGS, normalizeRouterConfig } from '../src/core/conf
 // 📖 Since the merge, the v2 engine lives in the main RouterRuntime.
 import { RouterRuntime, ROUTER_TOKENS_PATH } from '../src/core/router-daemon.js'
 
-function createRouterV2RuntimeForTest({ config, port = 0, logger = null, tokenPath = null, breakersPath = null, historyPath = null } = {}) {
+function createRouterV2RuntimeForTest({ config, port = 0, logger = null, tokenPath = null, coldStoragePath = null, historyPath = null } = {}) {
   const crypto = Math.random().toString(16).slice(2)
   return new RouterRuntime({
     config: config || {},
@@ -37,12 +37,12 @@ function createRouterV2RuntimeForTest({ config, port = 0, logger = null, tokenPa
     persistConfig: false,
     tokenPath: tokenPath || `/tmp/fcm-v2-test-tokens-${crypto}.json`,
     paths: {
-      breakers: breakersPath || `/tmp/fcm-v2-test-breakers-${crypto}.json`,
+      coldStorage: coldStoragePath || `/tmp/fcm-v2-test-cold-storage-${crypto}.json`,
       history: historyPath || `/tmp/fcm-v2-test-history-${crypto}.json`,
     },
   })
 }
-import { BreakerStore } from '../src/core/router-v2/breaker-store.js'
+import { ColdStorageStore } from '../src/core/router-v2/cold-storage-store.js'
 import { RequestHistory } from '../src/core/router-v2/request-history.js'
 import { classifyFailure, clientStatusForKind, FAILURE_KINDS } from '../src/core/router-v2/failure-classifier.js'
 import { validateChatCompletionPayload, createStreamReadinessTracker, estimateTokens } from '../src/core/router-v2/response-gate.js'
@@ -158,9 +158,8 @@ function buildRouterV2TestConfig(models, overrides = {}) {
       requestTimeoutMs: overrides.requestTimeoutMs ?? 2000,
       streamStallTimeoutMs: overrides.streamStallTimeoutMs ?? 500,
     },
-    circuitBreaker: {
-      ...DEFAULT_ROUTER_SETTINGS.circuitBreaker,
-      failureThreshold: overrides.failureThreshold ?? 3,
+    coldStorage: {
+      durationMs: overrides.durationMs ?? DEFAULT_ROUTER_SETTINGS.coldStorage.durationMs,
     },
   })
   // 📖 v2-specific knobs are read from the RAW config (the shared normalizer
@@ -197,10 +196,10 @@ async function withRouterV2TestServer(config, fn) {
     return await fn({ runtime, port, baseUrl: `http://127.0.0.1:${port}` })
   } finally {
     try { runtime.tokenTracker.flush({ force: true }) } catch {}
-    try { runtime.breakers.flush() } catch {}
+    try { runtime.coldStorage.flush() } catch {}
     try { runtime.history.flush() } catch {}
     await closeServer(server)
-    try { rmSync(runtime.breakers.path, { force: true }) } catch {}
+    try { rmSync(runtime.coldStorage.path, { force: true }) } catch {}
     try { rmSync(runtime.history.path, { force: true }) } catch {}
     try { rmSync(runtime.tokenTracker.path, { force: true }) } catch {}
   }
@@ -455,8 +454,8 @@ test('v2 fails over a 200 whose CONTENT is the provider credits notice and pause
 
           // 📖 Circuit accounting: the notice is a real failure, so health drops
           // and the model is paused with the credit-exhaustion reason.
-          assert.equal(runtime.breakers.get(brokeKey).consecutiveFailures, 1)
-          assert.equal(runtime.breakers.get(brokeKey).state, 'OPEN')
+          assert.equal(runtime.coldStorage.get(brokeKey).consecutiveFailures, 1)
+          assert.equal(runtime.coldStorage.get(brokeKey).state, 'COLD')
           const pause = runtime.quotaPauses.get(brokeKey)
           assert.ok(pause, 'credits notice must pause the model')
           assert.equal(runtime.quotaDetails.get(brokeKey).failure_kind, 'provider_credit_exhausted')
@@ -489,13 +488,15 @@ test('v2 answers 402 provider_credit_exhausted when every routed model is out of
         assert.ok(firstPayload.error.message.includes('test-set'))
         assert.ok(!JSON.stringify(firstPayload).includes('Please top up'), 'provider text must not leak into the answer')
 
-        // 📖 The model is now paused, so the next request takes the
-        // "all models unavailable" path: still 402, still the same code.
+        // 📖 The model is now in cold storage, so the next request takes the
+        // "no available route" path: 503 all_models_unavailable with expiry info.
         const second = await postChat(baseUrl)
         const secondPayload = await second.json()
-        assert.equal(second.status, 402)
-        assert.equal(secondPayload.error.code, 'provider_credit_exhausted')
-        assert.equal(pollinationsProvider.requests.length, 1, 'paused model must not be re-hit')
+        assert.equal(second.status, 503)
+        assert.equal(secondPayload.error.code, 'all_models_unavailable')
+        assert.equal(secondPayload.error.cold_storage?.length, 1)
+        assert.ok(secondPayload.error.cold_storage[0].cold_until)
+        assert.equal(pollinationsProvider.requests.length, 1, 'cold model must not be re-hit')
         assert.equal(runtime.quotaDetails.get('pollinations/deepseek').failure_kind, 'provider_credit_exhausted')
       })
     })
@@ -672,9 +673,9 @@ test('v2 fails over a client-caused 400 WITHOUT damaging the model circuit', asy
           assert.equal(response.status, 200)
           assert.equal((await response.json()).id, 'chatcmpl-lenient')
 
-          const breaker = runtime.breakers.get(`groq/${TEST_MODELS.groq}`)
-          assert.equal(breaker.consecutiveFailures, 0, 'client-caused 4xx must not count toward circuit-open')
-          assert.equal(breaker.state, 'CLOSED')
+          const breaker = runtime.coldStorage.get(`groq/${TEST_MODELS.groq}`)
+          assert.equal(breaker.consecutiveFailures, 0, 'client-caused 4xx must not count toward cold storage')
+          assert.equal(breaker.state, 'NORMAL')
         })
       })
     })
@@ -692,7 +693,7 @@ test('v2 marks a provider auth failure and still serves via another provider', a
         await withRouterV2TestServer(config, async ({ baseUrl, runtime }) => {
           const response = await postChat(baseUrl)
           assert.equal(response.status, 200)
-          const breaker = runtime.breakers.get(`groq/${TEST_MODELS.groq}`)
+          const breaker = runtime.coldStorage.get(`groq/${TEST_MODELS.groq}`)
           assert.equal(breaker.authError, true, 'auth failure must set the sticky auth flag')
           assert.equal(breaker.consecutiveFailures, 0, 'auth failure must not spin the failure counter')
         })
@@ -834,53 +835,48 @@ test('v2 ignores a residual lastResortModel config — whole-set failure stays a
   })
 })
 
-// ─── 10. Persisted breakers survive a restart ───────────────────────────────
+// ─── 10. Persisted cold storage survives a restart ──────────────────────────
 
-test('v2 breaker state survives a daemon restart via the persisted store', async () => {
-  const path = join(tmpdir(), `fcm-v2-breakers-test-${Date.now()}-${Math.random().toString(16).slice(2)}.json`)
+test('v2 cold-storage state survives a daemon restart via the persisted ledger', async () => {
+  const path = join(tmpdir(), `fcm-v2-cold-storage-test-${Date.now()}-${Math.random().toString(16).slice(2)}.json`)
   try {
-    const first = new BreakerStore({ path, logger: null })
-    first.markFailure('groq/model-a', { detail: 'boom', failureThreshold: 2 })
-    first.markFailure('groq/model-a', { detail: 'boom', failureThreshold: 2 })
-    assert.equal(first.get('groq/model-a').state, 'OPEN')
+    const first = new ColdStorageStore({ path, logger: null })
+    first.markFailure('groq/model-a', { detail: 'boom', durationMs: 60_000 })
+    first.markFailure('groq/model-a', { detail: 'boom', durationMs: 60_000 })
+    first.markFailure('groq/model-a', { detail: 'boom', durationMs: 60_000 })
+    assert.equal(first.get('groq/model-a').state, 'COLD')
     first.flush()
 
-    const second = new BreakerStore({ path, logger: null })
+    const second = new ColdStorageStore({ path, logger: null })
     const restored = second.get('groq/model-a')
-    assert.equal(restored.state, 'OPEN', 'OPEN state must survive restart')
-    assert.equal(restored.consecutiveFailures, 2)
-    assert.ok(restored.cooldownMs > 0)
-
-    // 📖 Escalating backoff: a second trip multiplies the cooldown.
-    const tripOneCooldown = restored.cooldownMs
-    second.markSuccess('groq/model-a', 30000)
-    second.markFailure('groq/model-a', { detail: 'again', failureThreshold: 2 })
-    second.markFailure('groq/model-a', { detail: 'again', failureThreshold: 2 })
-    const secondTrip = second.get('groq/model-a')
-    assert.equal(secondTrip.state, 'OPEN')
-    assert.ok(secondTrip.cooldownMs > tripOneCooldown, 'second trip must escalate the cooldown')
+    assert.equal(restored.state, 'COLD', 'COLD state must survive restart')
+    assert.equal(restored.consecutiveFailures, 3)
+    assert.ok(restored.coldUntil > restored.coldSince)
+    assert.equal(restored.coldReason, 'boom')
   } finally {
     rmSync(path, { force: true })
   }
 })
 
-test('v2 runtime restores breakers from disk on boot (restart scenario)', async () => {
-  const breakersPath = join(tmpdir(), `fcm-v2-runtime-breakers-${Date.now()}.json`)
+test('v2 runtime restores cold storage from disk on boot (restart scenario)', async () => {
+  const coldStoragePath = join(tmpdir(), `fcm-v2-runtime-cold-storage-${Date.now()}.json`)
   const config = buildRouterV2TestConfig(
     [{ provider: 'groq', model: TEST_MODELS.groq, priority: 1 }],
-    { maxRetries: 0, failureThreshold: 1 },
+    { maxRetries: 0 },
   )
   try {
-    const runtimeA = createRouterV2RuntimeForTest({ config, breakersPath })
+    const runtimeA = createRouterV2RuntimeForTest({ config, coldStoragePath })
     const verdict = classifyFailure({ status: 503 })
-    runtimeA.applyFailureVerdict(`groq/${TEST_MODELS.groq}`, verdict, { detail: 'HTTP 503', statusCode: 503 })
-    assert.equal(runtimeA.breakers.get(`groq/${TEST_MODELS.groq}`).state, 'OPEN')
-    runtimeA.breakers.flush()
+    for (let i = 0; i < 3; i += 1) {
+      runtimeA.applyFailureVerdict(`groq/${TEST_MODELS.groq}`, verdict, { detail: 'HTTP 503', statusCode: 503 })
+    }
+    assert.equal(runtimeA.coldStorage.get(`groq/${TEST_MODELS.groq}`).state, 'COLD')
+    runtimeA.coldStorage.flush()
 
-    const runtimeB = createRouterV2RuntimeForTest({ config, breakersPath })
-    assert.equal(runtimeB.breakers.get(`groq/${TEST_MODELS.groq}`).state, 'OPEN', 'a restarted daemon must remember the open circuit')
+    const runtimeB = createRouterV2RuntimeForTest({ config, coldStoragePath })
+    assert.equal(runtimeB.coldStorage.get(`groq/${TEST_MODELS.groq}`).state, 'COLD', 'a restarted daemon must remember the cold seat')
   } finally {
-    rmSync(breakersPath, { force: true })
+    rmSync(coldStoragePath, { force: true })
   }
 })
 
@@ -1114,7 +1110,7 @@ describe('failure classifier', () => {
 describe('decision trace', () => {
   it('builds a compact single-line header value', () => {
     const trace = createDecisionTrace({ requestId: 'req-1', set: 's', modelRequested: 'fcm' })
-    traceSkip(trace, 'a/b', 'circuit_open')
+    traceSkip(trace, 'a/b', 'cold_storage')
     traceAttempt(trace, 'a/b', { status: 503 })
     traceAttempt(trace, 'c/d', { status: 200 })
     finishTrace(trace, { outcome: 'served', servedModel: 'c/d', wallMs: 42 })
@@ -1430,7 +1426,7 @@ test('G1: a failed same-name seat rotates to the next same-name seat, never acro
   })
 })
 
-test('G1: an OPEN breaker on the high-priority same-name seat rotates to the same-name backup seat', async () => {
+test('G1: a COLD seat on the high-priority same-name tier rotates to the same-name backup seat', async () => {
   await withMockProvider(() => ({ body: okBody('chatcmpl-deepseek-backup') }), async (nvidiaProvider) => {
     await withMockProvider(() => ({ body: okBody('chatcmpl-groq-open-skipped') }), async (groqProvider) => {
       await withMockProvider(() => ({ body: okBody('chatcmpl-glm-should-not-run') }), async (pollinationsProvider) => {
@@ -1442,20 +1438,21 @@ test('G1: an OPEN breaker on the high-priority same-name seat rotates to the sam
           ]
           await withRouterV2TestServer(realmConfig(models), async ({ baseUrl, runtime }) => {
             injectRealmCatalog(runtime, models)
-            // 📖 Trip the breaker on the priority-2 deepseek seat BEFORE the request.
-            const entry = runtime.breakers.ensure(modelKey('groq', 'global:deepseek-v4.1-flash'), 30_000)
-            entry.state = 'OPEN'
-            entry.openedAt = Date.now()
-            entry.cooldownMs = 60_000
+            // 📖 Put the priority-2 deepseek seat into cold storage BEFORE the request.
+            const entry = runtime.coldStorage.ensure(modelKey('groq', 'global:deepseek-v4.1-flash'))
+            entry.state = 'COLD'
+            entry.coldSince = Date.now()
+            entry.coldUntil = Date.now() + 60_000
+            entry.coldReason = 'HTTP 503'
             const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
             assert.equal(response.status, 200)
             assert.equal((await response.json()).id, 'chatcmpl-deepseek-backup')
             assert.equal(
               response.headers.get('x-fcm-v2-model'),
               'nvidia/global:deepseek-v4.1-flash',
-              'an OPEN same-name seat must rotate to the same-name lower-priority seat',
+              'a COLD same-name seat must rotate to the same-name lower-priority seat',
             )
-            assert.equal(groqProvider.requests.length, 0, 'OPEN seat is skipped, not attempted')
+            assert.equal(groqProvider.requests.length, 0, 'COLD seat is skipped, not attempted')
             assert.equal(nvidiaProvider.requests.length, 1)
             assert.equal(pollinationsProvider.requests.length, 0, 'no cross-model fallback')
           })

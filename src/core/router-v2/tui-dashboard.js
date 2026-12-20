@@ -5,8 +5,8 @@
  * @details
  *   📖 Open with Shift+V. This overlay talks to the v2 daemon (own port
  *   range, own state files) and renders what v1's dashboard could not:
- *   - model states including DEGRADED (amber: failing, not yet tripped) and
- *     QUOTA_PAUSED (with expiry),
+ *   - model states including COLD (cold storage with reason + unlock time)
+ *     and QUOTA_PAUSED (with expiry),
  *   - the per-request fallback chain (which model was tried, what it returned
  *     with, what was skipped and why) straight from the persisted history,
  *   - a live "test via router" action that sends ONE real chat completion
@@ -430,16 +430,20 @@ function formatDurationV2(seconds) {
 
 function stateBadgeV2(modelState) {
   switch (modelState) {
-    case 'CLOSED': return { text: `✅ ${t('dashboard.working').toUpperCase()}`, color: themeColors.success }
-    case 'DEGRADED': return { text: `🟠 ${t('router.circuit.degraded').toUpperCase()}`, color: themeColors.warningBold }
-    case 'HALF_OPEN': return { text: `🔁 ${t('router.circuit.probing').toUpperCase()}`, color: themeColors.warning }
-    case 'OPEN': return { text: `⛔ ${t('router.circuit.down').toUpperCase()}`, color: themeColors.error }
+    case 'NORMAL': return { text: `✅ ${t('router.cold.normal').toUpperCase()}`, color: themeColors.success }
+    case 'COLD': return { text: `❄ ${t('router.cold.active').toUpperCase()}`, color: themeColors.warningBold }
     case 'AUTH_ERROR': return { text: `🔐 ${t('router.circuit.authError').toUpperCase()}`, color: themeColors.errorBold }
     case 'QUOTA_PAUSED': return { text: `🔥 ${t('router.circuit.quotaPaused').toUpperCase()}`, color: themeColors.warningBold }
     case 'STALE': return { text: `👻 ${t('router.circuit.deprecated').toUpperCase()}`, color: themeColors.dim }
     case 'UNSUPPORTED': return { text: `🚫 ${t('router.circuit.unsupported').toUpperCase()}`, color: themeColors.dim }
     default: return { text: `⏳ ${t('dashboard.pending').toUpperCase()}`, color: themeColors.dim }
   }
+}
+
+function formatColdUntil(iso) {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return '-'
+  return new Date(ms).toLocaleTimeString()
 }
 
 function attemptChainLabel(entry) {
@@ -509,13 +513,19 @@ export function renderRouterV2Dashboard(state, deps = {}) {
 
   if (!isRunning) {
     lines.push(`  ${themeColors.dim(t('router.v2.startToSeeChain'))}`)
-  } else if (routingOrder.length === 0) {
+  } else if (routingOrder.length === 0 && models.length === 0) {
     lines.push(`  ${themeColors.warning(t('router.v2.emptyCandidates'))}`)
   } else {
+    // 📖 每席都要显示：路由顺序里的席在前，冷藏中的席（已从候选跳过）也要列出。
+    const orderedKeys = new Set(routingOrder.map((entry) => entry.key))
+    const coldOnlyRows = models
+      .filter((model) => !orderedKeys.has(model.key))
+      .sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999))
+    const displayRows = [...routingOrder, ...coldOnlyRows]
     lines.push(`   ${themeColors.dim(padEndDisplay('PRI', 4))} ${themeColors.dim(padEndDisplay(t('router.model'), 44))} ${themeColors.dim(padEndDisplay(t('router.state'), 15))} ${themeColors.dim(padEndDisplay(t('router.uptime'), 7))} ${themeColors.dim(padEndDisplay('V2 ' + t('router.v2.testViaRouter'), 12))} ${themeColors.dim(t('router.v2.lastError'))}`)
-    const maxRows = Math.max(1, routingOrder.length)
-    routingOrder.forEach((entry, i) => {
-      const health = healthByKey.get(entry.key)
+    const maxRows = Math.max(1, displayRows.length)
+    displayRows.forEach((entry, i) => {
+      const health = healthByKey.get(entry.key) || entry
       const badge = stateBadgeV2(health?.state || entry.state || 'UNKNOWN')
       const uptime = health?.uptime != null ? `${Math.round(health.uptime * 100)}%` : '-'
       const test = testResults.get(entry.key)
@@ -525,11 +535,17 @@ export function renderRouterV2Dashboard(state, deps = {}) {
       else if (test?.ok === false) testLabel = themeColors.error(padEndDisplay(`❌ ${String(test.error || 'fail').slice(0, 6)}`, 12))
       const lastError = health?.last_error ? compactTextV2(health.last_error, 24) : themeColors.dim('-')
       const isCursorRow = i === cursor
-      const nextMarker = i === 0 ? themeColors.successBold('▶') : themeColors.dim(' ')
+      const nextMarker = i === 0 && routingOrder.length > 0 ? themeColors.successBold('▶') : themeColors.dim(' ')
       const rowText = ` ${nextMarker} ${padEndDisplay(String(entry.priority || i + 1), 4)} ${padEndDisplay(entry.key, 44)} ${padEndDisplay(badge.text, 15)} ${themeColors.dim(padEndDisplay(uptime, 7))} ${testLabel} ${lastError}`
       lines.push(isCursorRow
         ? themeColors.bgCursor(rowText + ' '.repeat(Math.max(0, width - displayWidth(rowText) - 3)))
         : rowText)
+      // 📖 冷藏席在下一行给出「冷藏中 · 原因 · 几点解卡」。
+      if ((health?.state || entry.state) === 'COLD') {
+        const reason = health?.cold_reason || health?.last_error || '-'
+        const until = formatColdUntil(health?.cold_until)
+        lines.push(`      ${themeColors.warning(t('router.cold.detail', { reason, until }))}`)
+      }
     })
     void maxRows
   }
@@ -567,9 +583,8 @@ export function renderRouterV2Dashboard(state, deps = {}) {
   if (isRecord(stateCounts)) {
     lines.push('')
     const chips = [
-      `✅ ${stateCounts.CLOSED ?? 0}`,
-      `🟠 degraded ${stateCounts.DEGRADED ?? 0}`,
-      `⛔ open ${stateCounts.OPEN ?? 0}`,
+      `✅ ${t('router.cold.normal')} ${stateCounts.NORMAL ?? 0}`,
+      `❄ ${t('router.cold.active')} ${stateCounts.COLD ?? 0}`,
       `🔐 auth ${stateCounts.AUTH_ERROR ?? 0}`,
       `🔥 quota ${stateCounts.QUOTA_PAUSED ?? 0}`,
     ]

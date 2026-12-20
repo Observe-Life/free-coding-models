@@ -227,11 +227,10 @@ export const DEFAULT_ROUTER_SETTINGS = Object.freeze({
     balanced: 30000,
     aggressive: 10000,
   }),
-  circuitBreaker: Object.freeze({
-    failureThreshold: 3,
-    initialCooldownMs: 30000,
-    maxCooldownMs: 300000,
-    backoffMultiplier: 2,
+  // 📖 线路冷藏（用户拍板）：连败 3 次或额度类失败 → 冷藏 24 小时，
+  // 📖 期间一律跳过，到点无条件自动归位。可按分组用 coldStorageDurationMs 覆盖。
+  coldStorage: Object.freeze({
+    durationMs: 24 * 60 * 60 * 1000,
   }),
   failover: Object.freeze({
     maxRetries: 3,
@@ -477,6 +476,8 @@ function normalizeRouterSets(sets) {
       // 503 no_healthy_seat_for_model. Only a real boolean `true` enables it —
       // a missing field, false, or any non-boolean garbage stays strict.
       crossModelFallback: rawSet.crossModelFallback === true,
+      // 📖 按分组冷藏时长覆盖：合法正整数毫秒生效，非法值存 null（回退全局默认）。
+      coldStorageDurationMs: normalizeColdDuration(rawSet.coldStorageDurationMs, null),
     }
   }
   return normalized
@@ -491,13 +492,17 @@ function normalizeRouterIntervals(intervals) {
   }
 }
 
-function normalizeRouterCircuitBreaker(circuitBreaker) {
-  const safeBreaker = isPlainObject(circuitBreaker) ? circuitBreaker : {}
+function normalizeColdDuration(value, fallback) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return fallback
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric) || numeric <= 0) return fallback
+  return Math.min(Math.round(numeric), 30 * 24 * 60 * 60 * 1000)
+}
+
+function normalizeRouterColdStorage(coldStorage) {
+  const safe = isPlainObject(coldStorage) ? coldStorage : {}
   return {
-    failureThreshold: normalizePositiveInteger(safeBreaker.failureThreshold, DEFAULT_ROUTER_SETTINGS.circuitBreaker.failureThreshold, { min: 1, max: 20 }),
-    initialCooldownMs: normalizePositiveInteger(safeBreaker.initialCooldownMs, DEFAULT_ROUTER_SETTINGS.circuitBreaker.initialCooldownMs, { min: 1000, max: 3600000 }),
-    maxCooldownMs: normalizePositiveInteger(safeBreaker.maxCooldownMs, DEFAULT_ROUTER_SETTINGS.circuitBreaker.maxCooldownMs, { min: 1000, max: 3600000 }),
-    backoffMultiplier: normalizePositiveInteger(safeBreaker.backoffMultiplier, DEFAULT_ROUTER_SETTINGS.circuitBreaker.backoffMultiplier, { min: 1, max: 10 }),
+    durationMs: normalizeColdDuration(safe.durationMs, DEFAULT_ROUTER_SETTINGS.coldStorage.durationMs),
   }
 }
 
@@ -578,7 +583,7 @@ export function normalizeRouterConfig(router) {
     sets,
     probeMode,
     probeIntervals: normalizeRouterIntervals(router.probeIntervals),
-    circuitBreaker: normalizeRouterCircuitBreaker(router.circuitBreaker),
+    coldStorage: normalizeRouterColdStorage(router.coldStorage),
     failover: normalizeRouterFailover(router.failover, router),
     scoring: normalizeRouterScoring(router.scoring),
     logLevel,
@@ -770,9 +775,9 @@ export function buildPersistedConfig(incomingConfig, diskConfig = _emptyConfig()
         ...normalizedDisk.router.probeIntervals,
         ...(isPlainObject(incomingConfig.router.probeIntervals) ? normalizedIncoming.router.probeIntervals : {}),
       },
-      circuitBreaker: {
-        ...normalizedDisk.router.circuitBreaker,
-        ...(isPlainObject(incomingConfig.router.circuitBreaker) ? normalizedIncoming.router.circuitBreaker : {}),
+      coldStorage: {
+        ...normalizedDisk.router.coldStorage,
+        ...(isPlainObject(incomingConfig.router.coldStorage) ? normalizedIncoming.router.coldStorage : {}),
       },
       scoring: {
         ...normalizedDisk.router.scoring,

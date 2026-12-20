@@ -339,10 +339,7 @@ function buildRouterTestConfig(models, overrides = {}) {
       requestTimeoutMs: 500,
       streamStallTimeoutMs: 100,
     },
-    circuitBreaker: {
-      ...DEFAULT_ROUTER_SETTINGS.circuitBreaker,
-      failureThreshold: 1,
-    },
+    coldStorage: { ...DEFAULT_ROUTER_SETTINGS.coldStorage },
   })
   return {
     telemetry: { enabled: false },

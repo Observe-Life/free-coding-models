@@ -57,7 +57,7 @@ export function createDecisionTrace({ requestId = null, set = null, protocol = '
 
 /**
  * 📖 Record that a candidate was excluded BEFORE any dispatch, with the
- * machine-readable reason (`circuit_open`, `quota_paused`, `auth_error`,
+ * machine-readable reason (`cold_storage`, `quota_paused`, `auth_error`,
  * `stale`, `missing_key`, `provider_blocked`, ...).
  */
 export function traceSkip(trace, model, reason) {

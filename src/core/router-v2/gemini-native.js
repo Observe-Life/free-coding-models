@@ -46,11 +46,11 @@
  *     answers or mid-stream — is nobody's fault. It is booked as
  *     `client_aborted` in the request history and NEVER produces breaker
  *     health damage, `served` outcomes or markSuccess calls.
- *   - Health integration is read-write: a catalog model with an OPEN circuit
- *     or an active quota pause fast-fails (503) without touching upstream
- *     until a successful native probe resets it. Model ids outside the
- *     sources.js googleai catalog are served 1:1 but never book breaker /
- *     probe state (bounded persistence).
+ *   - Health integration is read-write: a catalog model in cold storage
+ *     or with an active quota pause fast-fails (503) without touching upstream
+ *     until the cold deadline passes (probe results are display-only).
+ *     Model ids outside the sources.js googleai catalog are served 1:1 but
+ *     never book cold-storage / probe state (bounded persistence).
  *   - Security: sensitive inbound headers (Authorization / Cookie / x-api-key /
  *     x-fcm-* / x-request-id) are stripped before forwarding; the gateway's
  *     own `x-goog-api-key` is authoritative upstream. A client-supplied
@@ -479,21 +479,23 @@ export async function handleGeminiNativePassthrough({ req, res, url, runtime, re
   }
 
   const key = extractGeminiAccountingKey(url.pathname)
-  // 📖 E2: only catalog models (plus the fixed files key) book breaker/probe
+  // 📖 E2: only catalog models (plus the fixed files key) book cold-storage/probe
   // state; anything else is served 1:1 without touching the health ledgers,
   // so client-made model paths cannot grow the persisted stores unbounded.
   const isCatalogKey = key === GEMINI_NATIVE_FILES_KEY
     || GOOGLEAI_CATALOG_MODELS.has(key.slice('googleai/'.length))
   // 📖 E1: the passthrough READS the same health ledgers the engine routes
-  // by. An OPEN circuit or an active quota pause fast-fails without touching
-  // the upstream; a successful native probe resets the breaker and traffic
-  // resumes. (Non-catalog keys never get a breaker entry, so they pass.)
-  const breakerState = runtime.breakers.get(key)?.state || 'CLOSED'
-  if (breakerState === 'OPEN' || runtime.quotaPauseActive(key)) {
-    const reason = breakerState === 'OPEN'
-      ? `circuit OPEN for ${key}`
+  // by. A seat in cold storage or an active quota pause fast-fails without
+  // touching the upstream; cold storage ends only when its deadline passes.
+  // (Non-catalog keys never get a cold-storage entry, so they pass.)
+  const coldEntry = runtime.evaluateCold(key)
+  const coldState = coldEntry?.state || 'NORMAL'
+  if (coldState === 'COLD' || runtime.quotaPauseActive(key)) {
+    const until = Number.isFinite(coldEntry?.coldUntil) ? new Date(coldEntry.coldUntil).toISOString() : null
+    const reason = coldState === 'COLD'
+      ? `cold storage active for ${key}${until ? ` until ${until}` : ''}`
       : `quota pause active for ${key}`
-    sendGeminiError(res, 503, `Gemini native passthrough fast-fail: ${reason} (a successful probe resets it).`, requestId)
+    sendGeminiError(res, 503, `Gemini native passthrough fast-fail: ${reason}.`, requestId)
     appendHistoryEntry(runtime, { requestId, key, outcome: 'failed', attempts: [], wallMs: 0, stream: url.pathname.includes(':streamGenerateContent') })
     return
   }

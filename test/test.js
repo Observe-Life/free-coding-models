@@ -420,10 +420,7 @@ function buildRouterTestConfig(models, overrides = {}) {
       requestTimeoutMs: overrides.requestTimeoutMs ?? 1000,
       streamStallTimeoutMs: overrides.streamStallTimeoutMs ?? 200,
     },
-    circuitBreaker: {
-      ...DEFAULT_ROUTER_SETTINGS.circuitBreaker,
-      failureThreshold: 1,
-    },
+    coldStorage: { ...DEFAULT_ROUTER_SETTINGS.coldStorage },
   })
   return {
     telemetry: { enabled: false },
@@ -551,7 +548,7 @@ describe('router dashboard helpers', () => {
   it('normalizes malformed daemon payloads without throwing', () => {
     const snapshot = normalizeRouterDashboardSnapshot(null, {
       models: [
-        { provider: 'groq', model: 'llama', state: 'closed', score: '0.8', uptime: '0.5' },
+        { provider: 'groq', model: 'llama', state: 'normal', score: '0.8', uptime: '0.5' },
         null,
       ],
       requestLog: [{ model: 'groq/llama', status: 200, tokens: '12' }],
@@ -560,7 +557,7 @@ describe('router dashboard helpers', () => {
 
     assert.equal(snapshot.ok, false)
     assert.equal(snapshot.models.length, 2)
-    assert.equal(snapshot.models[0].state, 'CLOSED')
+    assert.equal(snapshot.models[0].state, 'NORMAL')
     assert.equal(snapshot.models[1].provider, 'unknown')
     assert.equal(snapshot.requestLog[0].tokens, 12)
     assert.equal(snapshot.tokens.today.total_tokens, 1000)
@@ -879,17 +876,17 @@ describe('router schema normalizer (GLM, Mistral, Codestral)', () => {
 })
 
 describe('router friendly labels + how-the-router-works help', () => {
-  it('translates CLOSED/OPEN/HALF_OPEN/AUTH_ERROR/STALE to plain English', () => {
-    // 📖 The CircuitBadge in RouterView should never show the raw jargon
-    // 📖 to the user. The help text must mention the friendly label
-    // 📖 instead of (or in addition to) the raw state name.
+  it('explains the two-state health model (Normal / Cold storage) and error flags in plain English', () => {
+    // 📖 The CircuitBadge in RouterView should never show raw jargon.
+    // 📖 The help text must describe the two-state model (Normal / Cold
+    // 📖 storage with reason + unlock time) plus the error flags.
     const lines = buildHowTheRouterWorksLines()
     const text = lines.join('\n')
-    assert.ok(text.includes('Healthy'), 'should mention Healthy (was CLOSED)')
-    assert.ok(text.includes('Down'), 'should mention Down (was OPEN)')
-    assert.ok(text.includes('Recovering'), 'should mention Recovering (was HALF_OPEN)')
-    assert.ok(text.includes('Auth error'), 'should mention Auth error (was AUTH_ERROR)')
-    assert.ok(text.includes('Deprecated'), 'should mention Deprecated (was STALE)')
+    assert.ok(text.includes('Normal'), 'should mention Normal')
+    assert.ok(text.includes('Cold storage'), 'should mention Cold storage')
+    assert.ok(text.includes('unlock time'), 'should mention the cold-storage unlock time')
+    assert.ok(text.includes('Auth error'), 'should mention Auth error')
+    assert.ok(text.includes('Deprecated'), 'should mention Deprecated')
   })
 
   it('explains the probe mechanism and rate limits in the help', () => {
@@ -3812,18 +3809,14 @@ describe('router daemon integration hardening', () => {
     })
   })
 
-  // 📖 Regression for issue #120 — HALF_OPEN recovery must NOT be skipped.
-  // 📖 The screenshot from the user showed a HALF_OPEN priority-#1 model
-  // 📖 being skipped for a CLOSED priority-#20 model. The priority-first
-  // 📖 comparator in getRoutingCandidates now guarantees explicit priority
-  // 📖 wins over circuit state, so a high-priority model mid-recovery is
-  // 📖 still tried before any lower-priority CLOSED fallback.
-  it('keeps a higher-priority HALF_OPEN model above a lower-priority CLOSED one (issue #120)', async () => {
+  // 📖 Regression for issue #120 — explicit priority still wins among NORMAL
+  // 📖 seats, while a COLD seat is skipped with zero exceptions.
+  it('keeps priority order for NORMAL seats and skips a priority-#1 COLD seat', async () => {
     await withMockProvider(() => ({
-      body: { id: 'chatcmpl-halfopen', choices: [{ message: { role: 'assistant', content: 'from-halfopen' } }] },
+      body: { id: 'chatcmpl-normal', choices: [{ message: { role: 'assistant', content: 'from-normal' } }] },
     }), async (groqProvider) => {
       await withMockProvider(() => ({
-        body: { id: 'chatcmpl-closed', choices: [{ message: { role: 'assistant', content: 'from-closed' } }] },
+        body: { id: 'chatcmpl-backup', choices: [{ message: { role: 'assistant', content: 'from-backup' } }] },
       }), async (nvidiaProvider) => {
         await withSourceUrls({ groq: groqProvider.url, nvidia: nvidiaProvider.url }, async () => {
           const config = buildRouterTestConfig([
@@ -3831,32 +3824,31 @@ describe('router daemon integration hardening', () => {
             { provider: 'nvidia', model: ROUTER_TEST_MODELS.nvidiaFast, priority: 5 },
           ])
           await withRouterTestServer(config, async ({ baseUrl, runtime }) => {
-            // 📖 Force groq (priority #1) into HALF_OPEN recovery. nvidia
-            // 📖 (priority #5) stays CLOSED. The OLD code would have sorted
-            // 📖 HALF_OPEN AFTER CLOSED regardless of priority; the NEW
-            // 📖 comparator must keep groq at the top.
             const groqKey = `groq/${ROUTER_TEST_MODELS.groqFast}`
-            const groqCircuit = runtime.circuit.get(groqKey)
-            assert.ok(groqCircuit, 'groq circuit entry must exist')
-            groqCircuit.state = 'HALF_OPEN'
-            groqCircuit.openedAt = Date.now() - 60_000
+            const nvidiaKey = `nvidia/${ROUTER_TEST_MODELS.nvidiaFast}`
 
-            // 📖 routingOrder surface: groq (HALF_OPEN, priority 1) MUST be
-            // 📖 before nvidia (CLOSED, priority 5) — issue #120's exact case.
-            const stats = await (await fetch(`${baseUrl}/stats`)).json()
-            assert.equal(stats.routingOrder[0].key, groqKey,
-              'priority-#1 HALF_OPEN must come before priority-#5 CLOSED')
-            assert.equal(stats.routingOrder[0].state, 'HALF_OPEN')
-            assert.equal(stats.routingOrder[1].key, `nvidia/${ROUTER_TEST_MODELS.nvidiaFast}`)
-            assert.equal(stats.routingOrder[1].state, 'CLOSED')
+            // 📖 Both seats NORMAL: priority-#1 comes first.
+            let stats = await (await fetch(`${baseUrl}/stats`)).json()
+            assert.equal(stats.routingOrder[0].key, groqKey, 'priority-#1 NORMAL must come first')
+            assert.equal(stats.routingOrder[0].state, 'NORMAL')
+            assert.equal(stats.routingOrder[1].key, nvidiaKey)
+            assert.equal(stats.routingOrder[1].state, 'NORMAL')
 
-            // 📖 End-to-end check: a real chat-completions request hits groq
-            // 📖 (the HALF_OPEN priority-#1), NOT nvidia (the CLOSED priority-#5).
+            // 📖 Cold seat is skipped even when it has priority #1.
+            const groqEntry = runtime.coldStorage.ensure(groqKey)
+            groqEntry.state = 'COLD'
+            groqEntry.coldSince = Date.now()
+            groqEntry.coldUntil = Date.now() + 60_000
+            groqEntry.coldReason = 'HTTP 503'
+            stats = await (await fetch(`${baseUrl}/stats`)).json()
+            assert.equal(stats.routingOrder.length, 1, 'COLD seat must leave routingOrder')
+            assert.equal(stats.routingOrder[0].key, nvidiaKey)
+
             const response = await postRouterChat(baseUrl)
             assert.equal(response.status, 200)
-            assert.equal(response.headers.get('x-fcm-router-model'), groqKey)
-            assert.equal(groqProvider.requests.length, 1)
-            assert.equal(nvidiaProvider.requests.length, 0)
+            assert.equal(response.headers.get('x-fcm-router-model'), nvidiaKey)
+            assert.equal(groqProvider.requests.length, 0, 'COLD priority-#1 seat must receive zero requests')
+            assert.equal(nvidiaProvider.requests.length, 1)
           })
         })
       })

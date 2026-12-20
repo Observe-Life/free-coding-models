@@ -239,6 +239,9 @@ function normalizeModelHealth(entry, index) {
     last_latency_ms: toFiniteNumber(model.last_latency_ms, null),
     uptime: toFiniteNumber(model.uptime, null),
     last_error: safeString(model.last_error, null),
+    cold_since: safeString(model.cold_since, null),
+    cold_until: safeString(model.cold_until, null),
+    cold_reason: safeString(model.cold_reason, null),
   }
 }
 
@@ -336,13 +339,18 @@ function formatPercent(value) {
 
 function modelStateBadge(state) {
   const label = safeString(state, 'UNKNOWN').toUpperCase()
-  if (label === 'CLOSED') return themeColors.success('● CLOSED')
-  if (label === 'HALF_OPEN') return themeColors.warning('◐ HALF')
-  if (label === 'OPEN') return themeColors.error('○ OPEN')
+  if (label === 'NORMAL') return themeColors.success(`● ${t('router.cold.normal').toUpperCase()}`)
+  if (label === 'COLD') return themeColors.warningBold(`❄ ${t('router.cold.active').toUpperCase()}`)
   if (label === 'AUTH_ERROR') return themeColors.error('⚠ AUTH')
   if (label === 'STALE') return themeColors.dim('💀 STALE')
   if (label === 'UNSUPPORTED') return themeColors.dim('× UNSUP')
   return themeColors.dim(`? ${label}`)
+}
+
+function formatColdClock(iso) {
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return '-'
+  return new Date(ms).toLocaleTimeString()
 }
 
 function statusBadge(status, snapshot) {
@@ -1003,6 +1011,12 @@ export function renderRouterDashboard(state, deps = {}) {
         lines.push(themeColors.bgCursor(rowText + ' '.repeat(Math.max(0, width - displayWidth(rowText) - 3))))
       } else {
         lines.push(rowText)
+      }
+      // 📖 冷藏席在下一行给出「冷藏中 · 原因 · 几点解卡」。
+      if (health?.state === 'COLD') {
+        const reason = health.cold_reason || health.last_error || '-'
+        const until = formatColdClock(health.cold_until)
+        lines.push(`    ${themeColors.warning(t('router.cold.detail', { reason, until }))}`)
       }
     }
   }

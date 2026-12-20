@@ -61,7 +61,7 @@ export function getRouterV2LogPath() {
 }
 
 /**
- * 📖 Directory holding v2 runtime state (breaker store, request history,
+ * 📖 Directory holding v2 runtime state (cold-storage ledger, request history,
  * token counters). Kept next to the classic config file so backups and
  * `--fix-permissions` cover the whole family.
  */
@@ -69,8 +69,8 @@ export function getRouterV2StateDir() {
   return homedir()
 }
 
-export function getRouterV2BreakersPath() {
-  return join(getRouterV2StateDir(), '.free-coding-models-router-v2-breakers.json')
+export function getRouterV2ColdStoragePath() {
+  return join(getRouterV2StateDir(), '.free-coding-models-router-v2-cold-storage.json')
 }
 
 export function getRouterV2HistoryPath() {

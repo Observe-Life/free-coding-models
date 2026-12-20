@@ -89,7 +89,7 @@ function createTestRuntime(config) {
   return createRouterRuntimeForTest({
     config,
     tokenPath: join(tmpdir(), `fcm-gemini-test-tokens-${testId}.json`),
-    breakersPath: join(tmpdir(), `fcm-gemini-test-breakers-${testId}.json`),
+    coldStoragePath: join(tmpdir(), `fcm-gemini-test-cold-storage-${testId}.json`),
     historyPath: join(tmpdir(), `fcm-gemini-test-history-${testId}.json`),
   })
 }
@@ -114,11 +114,11 @@ async function withGeminiTestServer(config, fn) {
     })
   } finally {
     process.env.FCM_GEMINI_NATIVE_UPSTREAM_ORIGIN = previousOrigin
-    try { runtime.breakers.flush() } catch {}
+    try { runtime.coldStorage.flush() } catch {}
     try { runtime.history.flush() } catch {}
     await closeServer(gateway)
     await closeServer(upstream.server)
-    try { rmSync(runtime.breakers.path, { force: true }) } catch {}
+    try { rmSync(runtime.coldStorage.path, { force: true }) } catch {}
     try { rmSync(runtime.history.path, { force: true }) } catch {}
     try { rmSync(runtime.tokenTracker.path, { force: true }) } catch {}
   }
@@ -333,7 +333,7 @@ describe('gemini-native passthrough integration', () => {
       await delay(50)
       assert.equal(hits, 1, `expected exactly 1 upstream request, got ${hits}`)
       // 📖 Failure booked into the breaker ledger (files key, health damage).
-      const breaker = runtime.breakers.get(GEMINI_NATIVE_FILES_KEY)
+      const breaker = runtime.coldStorage.get(GEMINI_NATIVE_FILES_KEY)
       assert.ok(breaker, 'files-key breaker entry missing')
       assert.equal(breaker.consecutiveFailures, 1)
     })
@@ -378,7 +378,7 @@ describe('gemini-native passthrough integration', () => {
     })
   })
 
-  it('repeated passthrough failures trip the breaker; a successful native probe resets it to CLOSED', async () => {
+  it('repeated passthrough failures enter cold storage; probe success never ends it early', async () => {
     // 📖 Uses a model id from the sources.js googleai catalog (gemini-3.8-flash):
     // breaker/probe bookkeeping is catalog-gated, so a non-catalog id would
     // never trip a breaker here (see the E2 test below).
@@ -409,15 +409,16 @@ describe('gemini-native passthrough integration', () => {
         assert.equal(response.status, 503)
         await response.text()
       }
-      const breaker = runtime.breakers.get(modelKey)
+      const breaker = runtime.coldStorage.get(modelKey)
       assert.ok(breaker, 'breaker entry missing after failures')
-      assert.equal(breaker.state, 'OPEN', `expected OPEN after 3 failed requests, got ${breaker.state}`)
+      assert.equal(breaker.state, 'COLD', `expected COLD after 3 failed requests, got ${breaker.state}`)
 
       // 📖 Native probe: free GET /v1beta/models/<model>, booked like a call.
+      // 📖 Probe success is display-only; cold storage ends only when time passes.
       mode = 'probe-ok'
       await runtime.probeCandidate({ provider: 'googleai', model: 'gemini-3.8-flash' })
-      const after = runtime.breakers.get(modelKey)
-      assert.equal(after.state, 'CLOSED', 'probe success must reset the breaker to CLOSED')
+      const after = runtime.coldStorage.get(modelKey)
+      assert.equal(after.state, 'COLD', 'probe success must not release a cold seat early')
       const probeHit = upstream.requests.find((r) => r.method === 'GET' && r.url === '/v1beta/models/gemini-3.8-flash')
       assert.ok(probeHit, 'probe must hit GET /v1beta/models/<model>')
       const probeWindow = runtime.probeWindows.get(modelKey) || []
@@ -606,7 +607,7 @@ describe('gemini-native passthrough: review-v1 remediation integration', () => {
       const entry = runtime.history.recent(10).find((e) => e.model_requested === 'googleai/gemini-3.8-flash')
       assert.ok(entry, 'history entry missing for the interrupted stream')
       assert.equal(entry.outcome, 'failed', 'an interrupted stream must never be booked as served')
-      const breaker = runtime.breakers.get('googleai/gemini-3.8-flash')
+      const breaker = runtime.coldStorage.get('googleai/gemini-3.8-flash')
       assert.ok(breaker, 'breaker entry missing after the interrupted stream')
       assert.ok(breaker.consecutiveFailures >= 1, 'stream interruption must damage health like a network failure')
     })
@@ -639,7 +640,7 @@ describe('gemini-native passthrough: review-v1 remediation integration', () => {
     }
   }, { timeout: 20000 })
 
-  it('E1: fast-fails with 503 and zero upstream hits while the catalog model circuit is OPEN', async () => {
+  it('E1: fast-fails with 503 and zero upstream hits while the catalog model is in cold storage', async () => {
     await withGeminiTestServer(KEYED_CONFIG, async ({ runtime, upstream, baseUrl }) => {
       upstream.state.handler = async (record, res) => {
         res.writeHead(503, { 'content-type': 'application/json' })
@@ -653,20 +654,20 @@ describe('gemini-native passthrough: review-v1 remediation integration', () => {
         })
         await response.text()
       }
-      assert.equal(runtime.breakers.get('googleai/gemini-3.8-flash')?.state, 'OPEN', 'setup: breaker must be OPEN')
+      assert.equal(runtime.coldStorage.get('googleai/gemini-3.8-flash')?.state, 'COLD', 'setup: seat must be COLD')
       const postsBefore = upstream.requests.filter((r) => r.method === 'POST').length
       const response = await fetch(`${baseUrl}/v1beta/models/gemini-3.8-flash:generateContent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ contents: [] }),
       })
-      assert.equal(response.status, 503, 'OPEN circuit fast-fails with 503')
+      assert.equal(response.status, 503, 'COLD seat fast-fails with 503')
       const payload = await response.json()
-      assert.match(payload.error.message, /circuit|OPEN/i)
+      assert.match(payload.error.message, /cold storage/i)
       assert.equal(
         upstream.requests.filter((r) => r.method === 'POST').length,
         postsBefore,
-        'an OPEN circuit must not touch the upstream',
+        'a COLD seat must not touch the upstream',
       )
     })
   })
@@ -719,7 +720,7 @@ describe('gemini-native passthrough: review-v1 remediation integration', () => {
       const entry = runtime.history.recent(10).find((e) => e.model_requested === 'googleai/totally-made-up-model')
       assert.ok(entry, 'history is still booked for non-catalog models')
       assert.equal(entry.outcome, 'served')
-      assert.ok(!runtime.breakers.get('googleai/totally-made-up-model'), 'no breaker key for non-catalog models')
+      assert.ok(!runtime.coldStorage.get('googleai/totally-made-up-model'), 'no breaker key for non-catalog models')
       assert.equal(runtime.probeWindows.has('googleai/totally-made-up-model'), false, 'no probe window for non-catalog models')
     })
   })
@@ -737,7 +738,7 @@ describe('gemini-native passthrough: review-v1 remediation integration', () => {
       })
       assert.equal(response.status, 503)
       await response.text()
-      assert.ok(!runtime.breakers.get('googleai/another-made-up-model'), 'failures of non-catalog models must not ensure breakers')
+      assert.ok(!runtime.coldStorage.get('googleai/another-made-up-model'), 'failures of non-catalog models must not ensure breakers')
     })
   })
 
@@ -839,7 +840,7 @@ describe('gemini-native passthrough: review-v1 remediation integration', () => {
 // ─── Review v2 remediation: B5/B6/B7 regression tests ───────────────────────
 
 describe('gemini-native passthrough: review-v2 remediation', () => {
-  it('B5: three client aborts before the upstream answers never damage health (breaker stays CLOSED, no fast-fail)', async () => {
+  it('B5: three client aborts before the upstream answers never damage health (seat stays NORMAL, no fast-fail)', async () => {
     await withGeminiTestServer(KEYED_CONFIG, async ({ runtime, upstream, baseUrl }) => {
       upstream.state.handler = async (record, res) => {
         // 📖 The upstream is healthy and just slow; the client gives up first.
@@ -864,9 +865,9 @@ describe('gemini-native passthrough: review-v2 remediation', () => {
         clearTimeout(killer)
         await delay(150)
       }
-      const breaker = runtime.breakers.get(modelKey)
+      const breaker = runtime.coldStorage.get(modelKey)
       assert.ok(
-        !breaker || (breaker.state === 'CLOSED' && breaker.consecutiveFailures === 0),
+        !breaker || (breaker.state === 'NORMAL' && breaker.consecutiveFailures === 0),
         `client aborts must not damage health: ${JSON.stringify(breaker)}`,
       )
       const entries = runtime.history.recent(10).filter((e) => e.model_requested === modelKey)
@@ -875,7 +876,7 @@ describe('gemini-native passthrough: review-v2 remediation', () => {
         assert.equal(entry.outcome, 'client_aborted', `a client abort must be marked, not served/failed: ${entry.outcome}`)
         assert.equal(entry.served_model, null, 'a client abort is not a served request')
       }
-      // 📖 Behavioral proof: the healthy model still serves (no false OPEN).
+      // 📖 Behavioral proof: the healthy model still serves (no false COLD).
       const healthy = await fetch(`${baseUrl}/v1beta/models/gemini-3.8-flash:generateContent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -914,9 +915,9 @@ describe('gemini-native passthrough: review-v2 remediation', () => {
       const entry = runtime.history.recent(10).find((e) => e.model_requested === 'googleai/gemini-3.8-flash')
       assert.ok(entry, 'history entry missing for the aborted stream')
       assert.equal(entry.outcome, 'client_aborted', `a mid-stream client abort must not be served: ${entry.outcome}`)
-      const breaker = runtime.breakers.get('googleai/gemini-3.8-flash')
+      const breaker = runtime.coldStorage.get('googleai/gemini-3.8-flash')
       assert.ok(
-        !breaker || (breaker.state === 'CLOSED' && breaker.consecutiveFailures === 0),
+        !breaker || (breaker.state === 'NORMAL' && breaker.consecutiveFailures === 0),
         `a client abort must not reset nor damage health: ${JSON.stringify(breaker)}`,
       )
     })
@@ -1128,9 +1129,9 @@ describe('gemini-native passthrough: review-v3 remediation', () => {
         const entry = runtime.history.recent(10).find((e) => e.model_requested === 'googleai/gemini-3.8-flash')
         assert.ok(entry, 'history entry missing')
         assert.equal(entry.outcome, 'client_aborted', `a departed client must be booked client_aborted, got ${entry.outcome}`)
-        const breaker = runtime.breakers.get('googleai/gemini-3.8-flash')
+        const breaker = runtime.coldStorage.get('googleai/gemini-3.8-flash')
         assert.ok(
-          !breaker || (breaker.state === 'CLOSED' && breaker.consecutiveFailures === 0),
+          !breaker || (breaker.state === 'NORMAL' && breaker.consecutiveFailures === 0),
           `a client abort while the error body is being read must not damage health: ${JSON.stringify(breaker)}`,
         )
       })

@@ -1429,7 +1429,7 @@ export function createOverlayRenderers(state, deps) {
   }
 
   // 📖 Router v2 (BETA) overlay (Shift+V): hardened failover daemon view with
-  // request chains, DEGRADED states and pinned-model tests through the router.
+  // request chains, COLD (cold storage) states and pinned-model tests through the router.
   function renderRouterV2Dashboard() {
     return renderRouterV2DashboardOverlay(state, { LOCAL_VERSION })
   }

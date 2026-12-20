@@ -88,13 +88,13 @@ import {
   DEFAULT_MIN_CALLS_FOR_SCORE as RUNTIME_MIN_CALLS,
 } from './runtime-telemetry.js'
 // 📖 Router v2 engine (merged into this daemon): typed failure classification,
-// content-level response gating, decision traces, persisted breakers, request
+// content-level response gating, decision traces, persisted cold storage, request
 // history and the Anthropic /v1/messages protocol. The router is now v2
 // internally while keeping every v1 endpoint, flag and port.
 import { classifyFailure, classifyStatus, clientStatusForKind, FAILURE_KINDS } from './router-v2/failure-classifier.js'
 import { validateChatCompletionPayload, createStreamReadinessTracker, estimateTokens } from './router-v2/response-gate.js'
 import { createDecisionTrace, traceSkip, traceAttempt, finishTrace, decisionHeaderValue, traceSummary } from './router-v2/decision-trace.js'
-import { BreakerStore } from './router-v2/breaker-store.js'
+import { ColdStorageStore } from './router-v2/cold-storage-store.js'
 import { RequestHistory } from './router-v2/request-history.js'
 import {
   anthropicErrorPayload,
@@ -1288,14 +1288,12 @@ export class RouterRuntime {
     this.tokenTracker = new TokenTracker(tokenPath, logger)
     this.modelCatalog = this.buildModelCatalog()
     this.probeWindows = new Map()
-    // 📖 v2 engine: persisted circuit breakers (survive restarts, DEGRADED
-    // warning state, escalating backoff). `this.circuit` stays the shared Map
-    // so every v1 read-path keeps working; it IS the breaker store's map.
-    this.breakers = new BreakerStore({
-      path: paths.breakers || join(homedir(), '.free-coding-models-router-v2-breakers.json'),
+    // 📖 线路冷藏账本：落盘 JSON，重启不丢；每席记录入冷藏时间、原因、到期时间。
+    this.coldStorage = new ColdStorageStore({
+      path: paths.coldStorage || join(homedir(), '.free-coding-models-router-v2-cold-storage.json'),
       logger,
     })
-    this.circuit = this.breakers.breakers
+    this.coldEntries = this.coldStorage.entries
     // 📖 v2 engine: persisted request history (fallback chains per request)
     // and the in-flight decision traces surfaced on /api/router-v2/*.
     this.history = new RequestHistory({
@@ -1394,9 +1392,9 @@ export class RouterRuntime {
       for (const model of set.models || []) {
         const key = modelKey(model.provider, model.model)
         if (!this.probeWindows.has(key)) this.probeWindows.set(key, [])
-        // 📖 v2: entries come from the persisted breaker store (restored state
-        // included); catalog-derived flags are refreshed on every boot.
-        const entry = this.breakers.ensure(key, router.circuitBreaker.initialCooldownMs)
+        // 📖 v2: entries come from the persisted cold-storage ledger (restored
+        // state included); catalog-derived flags are refreshed on every boot.
+        const entry = this.coldStorage.ensure(key)
         const catalogEntry = this.modelCatalog.get(key)
         entry.stale = !this.modelCatalog.has(key)
         entry.unsupported = Boolean(catalogEntry && !catalogEntry.routeable)
@@ -1531,7 +1529,7 @@ export class RouterRuntime {
     return [...(set?.models || [])].sort((a, b) => a.priority - b.priority)
   }
 
-  // ─── v2 engine: failover settings + quota pauses + breaker plumbing ───────
+  // ─── v2 engine: failover settings + quota pauses + cold storage plumbing ──
 
   // 📖 v2-specific failover knobs are read from the RAW config: the shared
   // normalizer only knows the v1 field names and would drop the new ones.
@@ -1550,14 +1548,21 @@ export class RouterRuntime {
     }
   }
 
-  breakerParams() {
-    const cb = this.routerConfig().circuitBreaker
-    return {
-      failureThreshold: cb.failureThreshold,
-      initialCooldownMs: cb.initialCooldownMs,
-      maxCooldownMs: cb.maxCooldownMs,
-      backoffMultiplier: cb.backoffMultiplier,
+  // 📖 每席冷藏时长：优先所在分组的 coldStorageDurationMs 覆盖，否则全局默认。
+  coldDurationMsFor(key) {
+    const router = this.routerConfig()
+    const activeName = router.activeSet
+    const names = [activeName, ...Object.keys(router.sets || {}).filter((name) => name !== activeName)]
+    for (const name of names) {
+      const set = router.sets?.[name]
+      if (!set || !Array.isArray(set.models)) continue
+      if (!set.models.some((model) => modelKey(model.provider, model.model) === key)) continue
+      if (Number.isFinite(set.coldStorageDurationMs) && set.coldStorageDurationMs > 0) {
+        return set.coldStorageDurationMs
+      }
+      break
     }
+    return router.coldStorage.durationMs
   }
 
   quotaPauseActive(key) {
@@ -1576,9 +1581,17 @@ export class RouterRuntime {
       .filter(Boolean)
   }
 
-  updateCircuitForCooldown(key) {
-    // 📖 v2: lazy OPEN -> HALF_OPEN promotion lives in the breaker store.
-    return this.breakers.evaluate(key)
+  evaluateCold(key) {
+    // 📖 到期无条件自动归位：惰性判定，路由打分/面板读取前调用。
+    // 📖 解卡瞬间一并清掉伴随的 quota pause，保证归位后不再被旧暂停挡住。
+    const before = this.coldStorage.get(key)?.state
+    const entry = this.coldStorage.evaluate(key)
+    if (before === 'COLD' && entry?.state === 'NORMAL') {
+      this.quotaPauses.delete(key)
+      this.quotaExhausted.delete(key)
+      this.quotaDetails.delete(key)
+    }
+    return entry
   }
 
   recordProbeResult(key, result) {
@@ -1591,7 +1604,7 @@ export class RouterRuntime {
       model: key,
       status: result.ok ? 'ok' : 'fail',
       latency_ms: result.latencyMs ?? null,
-      circuit_state: this.circuit.get(key)?.state || 'UNKNOWN',
+      cold_state: this.coldEntries.get(key)?.state || 'UNKNOWN',
     })
 
     // 📖 Issue #147: the web dashboard (web/src/hooks/useSocket.js) only listens
@@ -1635,47 +1648,57 @@ export class RouterRuntime {
   }
 
   markAuthError(key, detail = 'authentication failed') {
-    const state = this.breakers.get(key)
+    const state = this.coldStorage.get(key)
     if (!state) return
-    this.breakers.markFailure(key, { ...this.breakerParams(), detail, authError: true })
-    this.broadcast('circuit', { model: key, old_state: state.state, new_state: 'AUTH_ERROR', cooldown_ms: 0 })
+    this.coldStorage.markFailure(key, { detail, authError: true })
+    this.broadcast('cold_storage', { model: key, old_state: state.state, new_state: 'AUTH_ERROR', cold_until: null })
   }
 
   markSuccess(key, latencyMs = null) {
-    const oldState = this.breakers.get(key)?.state
-    this.breakers.markSuccess(key, this.routerConfig().circuitBreaker.initialCooldownMs)
+    const oldState = this.coldStorage.get(key)?.state
+    this.coldStorage.markSuccess(key)
     this.quotaExhausted.delete(key)
     this.quotaDetails.delete(key)
     this.quotaPauses.delete(key)
-    if (oldState && oldState !== 'CLOSED') {
-      this.broadcast('circuit', { model: key, old_state: oldState, new_state: 'CLOSED', cooldown_ms: 0 })
+    const newState = this.coldStorage.get(key)?.state
+    if (oldState && newState && oldState !== newState) {
+      this.broadcast('cold_storage', { model: key, old_state: oldState, new_state: newState, cold_until: null })
     }
     if (latencyMs !== null) this.recordProbeResult(key, { ok: true, latencyMs, code: 200 })
   }
 
-  // 📖 Single funnel from a failure verdict to health state (v2): circuit
-  // damage, quota pause and probe-window recording all derive from the
+  // 📖 Single funnel from a failure verdict to health state (v2): cold-storage
+  // entry, quota pause and probe-window recording all derive from the
   // classifier's policy instead of ad-hoc per-path bookkeeping.
   applyFailureVerdict(key, verdict, { detail, statusCode = null, latencyMs = null, meta = {} } = {}) {
     if (verdict.kind === FAILURE_KINDS.AUTH) {
-      this.breakers.markFailure(key, { ...this.breakerParams(), detail, statusCode, authError: true })
-      this.broadcast('circuit', { model: key, state: 'AUTH_ERROR', reason: detail })
+      this.coldStorage.markFailure(key, { detail, authError: true })
+      this.broadcast('cold_storage', { model: key, state: 'AUTH_ERROR', reason: detail })
     } else if (verdict.healthDamage) {
-      const result = this.breakers.markFailure(key, { ...this.breakerParams(), detail, statusCode })
-      this.broadcast('circuit', {
+      const immediate = verdict.kind === FAILURE_KINDS.RATE_LIMIT
+        || verdict.kind === FAILURE_KINDS.QUOTA
+        || verdict.kind === FAILURE_KINDS.PROVIDER_CREDIT_EXHAUSTED
+        || meta.quotaExhausted === true
+      const result = this.coldStorage.markFailure(key, {
+        detail,
+        immediate,
+        durationMs: this.coldDurationMsFor(key),
+      })
+      this.broadcast('cold_storage', {
         model: key,
         state: result.state,
-        opened: result.opened,
-        degraded: result.degraded,
+        entered_cold: result.enteredCold,
+        cold_until: result.coldUntil,
         reason: detail,
       })
-      if (result.opened) this.logger.warn(`Circuit opened for ${key}`, { reason: detail })
-      else if (result.degraded) this.logger.warn(`Circuit DEGRADED for ${key}`, { reason: detail })
+      if (result.enteredCold) {
+        this.logger.warn(`Cold storage entered for ${key}`, { reason: detail, until: result.coldUntil })
+      }
     } else {
       // 📖 No health damage (client-caused 4xx): remember the reason for the
-      // dashboards but never push the breaker toward OPEN.
-      const breaker = this.breakers.ensure(key, this.routerConfig().circuitBreaker.initialCooldownMs)
-      breaker.lastError = detail
+      // dashboards but never push the seat toward cold storage.
+      const entry = this.coldStorage.ensure(key)
+      entry.lastError = detail
     }
     // 📖 Quota bookkeeping: the pause map drives routing skips (Retry-After
     // aware); the legacy set feeds the all-models-failed error payloads.
@@ -1798,14 +1821,14 @@ export class RouterRuntime {
       const score = hasData
         ? (weights.latencyWeight * latencyScore) + (weights.uptimeWeight * uptimeScore)
         : 0.5
-      const state = this.updateCircuitForCooldown(key) || {}
+      const state = this.evaluateCold(key) || {}
       return {
         ...entry,
         key,
         score,
         priorityBonus,
         stats,
-        circuit: state,
+        cold: state,
         catalog: this.modelCatalog.get(key) || null,
       }
     })
@@ -1827,9 +1850,8 @@ export class RouterRuntime {
   // 📖 being healthy). Users set the fallback chain on purpose; routing must
   // 📖 respect it.
   // 📖
-  // 📖 Circuit-breaker safety is preserved: CLOSED (healthy) models always come
-  // 📖 before HALF_OPEN (probing after cooldown) models, so a recovering model
-  // 📖 never pre-empts a known-good one.
+  // 📖 排序里的电路判据只有「正常/冷藏中」二值：冷藏中一律不进候选。
+  // 📖 跳过冷藏席发生在同名席匹配之后、组内轮换之前（与 G1/G3 正交）。
   getRoutingCandidates(set, { trace = null, blockedProviders = null, requestedModelName = null, crossModelFallback = false } = {}) {
     const scored = this.scoreCandidates(set)
     // 📖 G1 组链按请求模型名匹配席位（用户拍板的组语义：分组 ← 多个不同名字的
@@ -1852,19 +1874,24 @@ export class RouterRuntime {
         traceSkip(trace, candidate.key, 'name_mismatch')
         continue
       }
+      // 📖 冷藏中：一律跳过，零例外（全组冷藏交给上层报无可用线路）。
+      if (candidate.cold?.state === 'COLD') {
+        traceSkip(trace, candidate.key, 'cold_storage')
+        continue
+      }
       if (blockedProviders?.has(candidate.provider)) {
         traceSkip(trace, candidate.key, 'provider_blocked')
         continue
       }
-      if (!candidate.catalog || candidate.circuit?.stale) {
+      if (!candidate.catalog || candidate.cold?.stale) {
         traceSkip(trace, candidate.key, 'stale')
         continue
       }
-      if (!candidate.catalog.routeable || candidate.circuit?.unsupported) {
+      if (!candidate.catalog.routeable || candidate.cold?.unsupported) {
         traceSkip(trace, candidate.key, 'unsupported')
         continue
       }
-      if (candidate.circuit?.authError) {
+      if (candidate.cold?.authError) {
         traceSkip(trace, candidate.key, 'auth_error')
         continue
       }
@@ -1873,33 +1900,16 @@ export class RouterRuntime {
         continue
       }
       // 📖 v2: a rate-limited model is paused for its Retry-After window and
-      // skipped entirely, instead of being retried until its circuit opens.
+      // skipped entirely, instead of being retried until it enters cold storage.
       if (this.quotaPauseActive(candidate.key)) {
         traceSkip(trace, candidate.key, 'quota_paused')
         continue
       }
-      const state = candidate.circuit?.state || 'UNKNOWN'
-      if (state !== 'CLOSED' && state !== 'HALF_OPEN' && state !== 'DEGRADED') {
-        traceSkip(trace, candidate.key, state === 'OPEN' ? 'circuit_open' : 'circuit_state')
-        continue
-      }
       usable.push(candidate)
     }
-    // 📖 New ordering: prioritize by explicit priority first, then by circuit state
-    // 📖 (CLOSED before DEGRADED before HALF_OPEN), and finally by health score
-    // 📖 (higher is better). This ensures a higher-priority model is never
-    // 📖 skipped just because it is in HALF_OPEN while a lower-priority CLOSED
-    // 📖 model is available. DEGRADED (failing, not yet tripped) still routes.
-    const stateOrder = { CLOSED: 0, DEGRADED: 1, HALF_OPEN: 2 }
+    // 📖 候选全是「正常」席：按显式优先级排序，同优先级再比健康分。
     const comparator = (a, b) => {
       if (a.priority !== b.priority) return a.priority - b.priority
-      const aState = a.circuit?.state || 'UNKNOWN'
-      const bState = b.circuit?.state || 'UNKNOWN'
-      if (aState !== bState) {
-        const aRank = stateOrder[aState] ?? 3
-        const bRank = stateOrder[bState] ?? 3
-        return aRank - bRank
-      }
       // higher score first
       return b.score - a.score
     }
@@ -1927,44 +1937,55 @@ export class RouterRuntime {
       provider: candidate.provider,
       model: candidate.model,
       priority: candidate.priority,
-      state: candidate.circuit?.state || 'UNKNOWN',
+      state: candidate.cold?.state || 'UNKNOWN',
       score: Number(candidate.score.toFixed(4)),
     }))
   }
 
   getModelHealth(set = this.getSet()) {
-    return this.scoreCandidates(set || { models: [] }).map((candidate) => ({
-      provider: candidate.provider,
-      model: candidate.model,
-      key: candidate.key,
-      priority: candidate.priority,
-      state: candidate.circuit?.authError
-        ? 'AUTH_ERROR'
-        : candidate.circuit?.stale
-          ? 'STALE'
-          : candidate.circuit?.unsupported
-            ? 'UNSUPPORTED'
-            : this.quotaPauseActive(candidate.key)
-              ? 'QUOTA_PAUSED'
-              : candidate.circuit?.state || 'UNKNOWN',
-      score: Number(candidate.score.toFixed(4)),
-      last_latency_ms: candidate.stats.last?.latencyMs ?? null,
-      uptime: candidate.stats.uptime,
-      last_error: candidate.circuit?.lastError || null,
-      quota_paused_until: this.quotaPauses.get(candidate.key)
-        ? new Date(this.quotaPauses.get(candidate.key).until).toISOString()
-        : null,
-      // 📖 AI Latency benchmark results for the Router Dashboard's "Probe all"
-      // 📖 button. Mirrors the per-model fields already exposed on /api/models
-      // 📖 so the set list can show live AI latency + TPS after a probe.
-      isBenchmarking: this.webBenchmarkRunning?.has(candidate.key) || false,
-      benchmark: this.webBenchmarkResults?.get(candidate.key) || null,
-    }))
+    return this.scoreCandidates(set || { models: [] }).map((candidate) => {
+      const cold = candidate.cold || {}
+      const coldUntilIso = Number.isFinite(cold.coldUntil) ? new Date(cold.coldUntil).toISOString() : null
+      const coldSinceIso = Number.isFinite(cold.coldSince) ? new Date(cold.coldSince).toISOString() : null
+      return {
+        provider: candidate.provider,
+        model: candidate.model,
+        key: candidate.key,
+        priority: candidate.priority,
+        state: cold.authError
+          ? 'AUTH_ERROR'
+          : cold.stale
+            ? 'STALE'
+            : cold.unsupported
+              ? 'UNSUPPORTED'
+              : cold.state === 'COLD'
+                ? 'COLD'
+                : this.quotaPauseActive(candidate.key)
+                  ? 'QUOTA_PAUSED'
+                  : 'NORMAL',
+        score: Number(candidate.score.toFixed(4)),
+        last_latency_ms: candidate.stats.last?.latencyMs ?? null,
+        uptime: candidate.stats.uptime,
+        last_error: cold.lastError || null,
+        // 📖 面板显示「正常 / 冷藏中·原因·几点解卡」所需字段。
+        cold_since: cold.state === 'COLD' ? coldSinceIso : null,
+        cold_until: cold.state === 'COLD' ? coldUntilIso : null,
+        cold_reason: cold.state === 'COLD' ? (cold.coldReason || cold.lastError || null) : null,
+        quota_paused_until: this.quotaPauses.get(candidate.key)
+          ? new Date(this.quotaPauses.get(candidate.key).until).toISOString()
+          : null,
+        // 📖 AI Latency benchmark results for the Router Dashboard's "Probe all"
+        // 📖 button. Mirrors the per-model fields already exposed on /api/models
+        // 📖 so the set list can show live AI latency + TPS after a probe.
+        isBenchmarking: this.webBenchmarkRunning?.has(candidate.key) || false,
+        benchmark: this.webBenchmarkResults?.get(candidate.key) || null,
+      }
+    })
   }
 
-  // 📖 v2: breaker census for dashboards (CLOSED / DEGRADED / OPEN / ...).
+  // 📖 v2: cold-storage census for dashboards (NORMAL / COLD / ...).
   getModelStates(set = this.getSet()) {
-    const counts = { CLOSED: 0, DEGRADED: 0, OPEN: 0, HALF_OPEN: 0, AUTH_ERROR: 0, QUOTA_PAUSED: 0 }
+    const counts = { NORMAL: 0, COLD: 0, AUTH_ERROR: 0, QUOTA_PAUSED: 0 }
     for (const model of this.getModelHealth(set || { models: [] })) {
       if (counts[model.state] !== undefined) counts[model.state] += 1
     }
@@ -2147,11 +2168,11 @@ export class RouterRuntime {
       userCustomized: router.userCustomized === true,
       brokenModelCount: (activeSet?.models || []).filter((m) => {
         const key = `${m.provider}/${m.model}`
-        // 📖 this.circuit stores the raw flags (authError / stale / unsupported)
+        // 📖 this.coldEntries stores the raw flags (authError / stale / unsupported)
         // 📖 alongside the translated `state`. We read the raw flags so a
-        // 📖 model that just auth-errored (state: CLOSED + authError: true)
-        // 📖 is still flagged as broken, not just one whose state is OPEN.
-        const cb = this.circuit?.get?.(key)
+        // 📖 model that just auth-errored (state: NORMAL + authError: true)
+        // 📖 is still flagged as broken, not just one whose state is COLD.
+        const cb = this.coldEntries?.get?.(key)
         return Boolean(cb?.authError || cb?.stale)
       }).length,
       inFlight: this.inFlight,
@@ -2162,7 +2183,7 @@ export class RouterRuntime {
       configPath: CONFIG_PATH,
       tokenStatsPath: ROUTER_TOKENS_PATH,
       logPath: ROUTER_LOG_PATH,
-      // 📖 v2 engine: failover knobs, live breaker census, quota pauses and
+      // 📖 v2 engine: failover knobs, live cold-storage census, quota pauses and
       // the persisted request-history aggregates for dashboards.
       router: 'v2',
       failover: {
@@ -2223,8 +2244,8 @@ export class RouterRuntime {
         completed: this.webGlobalBenchmarkCompleted || 0,
       },
       requestLog: this.requestLog.slice(0, 20),
-      // 📖 v2 engine: persisted breakers + recent decision traces.
-      breakers: this.breakers.snapshot(),
+      // 📖 v2 engine: persisted cold-storage ledger + recent decision traces.
+      coldStorage: this.coldStorage.snapshot(),
       traces: this.recentTraces.slice(-20).map((trace) => this.historyEntryFromTrace(trace)),
       activeRequests: Array.from(this.activeRequests.values()).map(r => ({
         requestId: r.requestId,
@@ -2235,11 +2256,12 @@ export class RouterRuntime {
         tokens: r.tokens,
         stalled: r.stalled
       })),
-      circuitBreakers: Object.fromEntries([...this.circuit.entries()].map(([key, value]) => [key, {
+      coldStorageEntries: Object.fromEntries([...this.coldEntries.entries()].map(([key, value]) => [key, {
         state: value.authError ? 'AUTH_ERROR' : value.stale ? 'STALE' : value.unsupported ? 'UNSUPPORTED' : value.state,
         consecutiveFailures: value.consecutiveFailures,
-        cooldownMs: value.cooldownMs,
-        openedAt: value.openedAt ? new Date(value.openedAt).toISOString() : null,
+        coldSince: Number.isFinite(value.coldSince) ? new Date(value.coldSince).toISOString() : null,
+        coldUntil: Number.isFinite(value.coldUntil) ? new Date(value.coldUntil).toISOString() : null,
+        coldReason: value.coldReason || null,
         lastError: value.lastError,
       }])),
     }
@@ -2338,7 +2360,7 @@ export class RouterRuntime {
     const set = this.getSet()
     if (!set) return
     const candidates = this.scoreCandidates(set)
-      .filter((candidate) => candidate.catalog?.routeable && !candidate.circuit?.stale)
+      .filter((candidate) => candidate.catalog?.routeable && !candidate.cold?.stale)
     // 📖 Probe-cache (t1): skip models that are still fresh + ok in the persistent
     // 📖 cache. Broken models naturally pass through (isProbeCacheFresh returns false
     // 📖 for them), so recovery detection keeps working unchanged.
@@ -2362,13 +2384,13 @@ export class RouterRuntime {
    * 📖 1. Identify broken models in the active set
    * 📖    (state === AUTH_ERROR or persistent TIMEOUT).
    * 📖 2. For each broken model, pick a working alternative:
-   * 📖    a. Prefer a same-provider model that's currently CLOSED.
-   * 📖    b. Fall back to any keyed-provider model that's CLOSED.
+   * 📖    a. Prefer a same-provider model that's currently NORMAL.
+   * 📖    b. Fall back to any keyed-provider model that's NORMAL.
    * 📖 3. Replace in place, preserving priority order.
    * 📖 4. Broadcast a `set_change` so the UI refreshes.
    *
    * 📖 Should be called once at startup, AFTER the first `runProbeBurst`
-   * 📖 so the circuit-breaker data is fresh.
+   * 📖 so the cold-storage data is fresh.
    */
   async autoHealActiveSet() {
     const router = this.routerConfig()
@@ -2394,25 +2416,25 @@ export class RouterRuntime {
       if (!providerProbeStats.has(providerKey)) providerProbeStats.set(providerKey, { probed: 0, authError: 0, stale: 0, alive: 0 })
       for (const [modelId, , tier, sweScore, ctx] of source.models || []) {
         const key = `${providerKey}/${modelId}`
-        const cb = this.circuit?.get?.(key) || {}
+        const cb = this.coldEntries?.get?.(key) || {}
         const state = cb.state || 'UNKNOWN'
         const authError = !!cb.authError
         const stale = !!cb.stale
-        const isAlive = !cb.lastErrorAt ? true : (state === 'CLOSED' && !authError && !stale)
+        const isAlive = !cb.lastErrorAt ? true : (state === 'NORMAL' && !authError && !stale)
         const tierRank = ['S+', 'S', 'A+', 'A', 'A-', 'B+', 'B', 'C'].indexOf(tier)
         const score = Number.isFinite(tierRank) && tierRank >= 0
           ? (10 - tierRank) * 100 + (Number.parseFloat(sweScore) || 0)
           : 0
         healthByKey.set(key, { state, authError, stale, isAlive, score, existsInCatalog: true })
         // 📖 Only count "alive" picks if we have actual evidence (i.e.
-        // 📖 at least one probe has CLOSED). Otherwise the provider is
+        // 📖 at least one probe has NORMAL). Otherwise the provider is
         // 📖 unproven and we treat it as a fallback, not a preferred pick.
         if (cb.lastErrorAt) {
           const stats = providerProbeStats.get(providerKey)
           stats.probed += 1
           if (authError) stats.authError += 1
           else if (stale) stats.stale += 1
-          else if (state === 'CLOSED') stats.alive += 1
+          else if (state === 'NORMAL') stats.alive += 1
         }
         if (isAlive) {
           if (!aliveByProvider.has(providerKey)) aliveByProvider.set(providerKey, [])
@@ -2422,13 +2444,13 @@ export class RouterRuntime {
     }
 
     // 📖 Build the "proven-alive" provider set: providers where at
-    // 📖 least one probe has come back CLOSED (not auth-errored or
+    // 📖 least one probe has come back NORMAL (not auth-errored or
     // 📖 stale). Providers with zero proven-alive models are filtered
     // 📖 out of `aliveByProvider` so the auto-heal doesn't pick unproven
     // 📖 candidates and end up with another broken replacement.
     for (const [providerKey, stats] of providerProbeStats.entries()) {
       if (stats.probed > 0 && stats.alive === 0) {
-        // 📖 Probed but no model ever returned CLOSED → the user's key
+        // 📖 Probed but no model ever returned NORMAL → the user's key
         // 📖 for this provider is dead. Drop all candidates from this
         // 📖 provider so the picker falls through to a working one.
         aliveByProvider.delete(providerKey)
@@ -2451,7 +2473,7 @@ export class RouterRuntime {
     for (const entry of set.models) {
       const key = `${entry.provider}/${entry.model}`
       if (!healthByKey.has(key)) {
-        const cb = this.circuit?.get?.(key) || {}
+        const cb = this.coldEntries?.get?.(key) || {}
         healthByKey.set(key, {
           state: cb.state || 'UNKNOWN',
           authError: !!cb.authError,
@@ -2465,8 +2487,8 @@ export class RouterRuntime {
 
     // 📖 Decide what's broken. We heal AUTH_ERROR (key is wrong for that
     // 📖 model) and STALE/TIMEOUT (upstream isn't responding). We do
-    // 📖 NOT heal HALF_OPEN (recovering) or OPEN (circuit breaker tripped
-    // 📖 on a transient blip) - those should resolve on their own.
+    // 📖 NOT heal COLD seats (cold storage isolates them until the deadline;
+    // 📖 they return automatically).
     const isBroken = (key) => {
       const health = healthByKey.get(key)
       if (!health) return false
@@ -2477,7 +2499,7 @@ export class RouterRuntime {
     if (broken.length === 0) return { ok: true, replaced: 0, reason: 'no_broken_models' }
 
     // 📖 Build the replacement list. Same provider first, then any.
-    // 📖 We skip candidates that the circuit breaker already knows are
+    // 📖 We skip candidates that the cold-storage ledger already knows are
     // 📖 broken (authError / stale) so we don't swap a broken model for
     // 📖 another broken model of the same provider.
     const usedKeys = new Set(set.models.map((m) => `${m.provider}/${m.model}`))
@@ -2595,7 +2617,7 @@ export class RouterRuntime {
         const set = this.getSet()
         if (!set || this.shuttingDown) return
         const candidates = this.scoreCandidates(set)
-          .filter((candidate) => candidate.catalog?.routeable && !candidate.circuit?.stale)
+          .filter((candidate) => candidate.catalog?.routeable && !candidate.cold?.stale)
         const stagger = candidates.length > 0 ? Math.max(250, Math.floor(interval / candidates.length)) : interval
         candidates.forEach((candidate, index) => {
           const timeout = setTimeout(() => {
@@ -2634,7 +2656,7 @@ export class RouterRuntime {
     if (!catalog) return { error: `Unknown model: ${key}` }
     if (!isRouteableProvider(pinned.provider, sources)) return { error: `Provider is not routeable: ${pinned.provider}` }
     if (!this.getApiKeyForProvider(pinned.provider)) return { error: `No API key configured for ${pinned.provider}` }
-    const breaker = this.breakers.get(key) || {}
+    const cold = this.coldStorage.get(key) || {}
     return {
       candidate: {
         provider: pinned.provider,
@@ -2643,7 +2665,7 @@ export class RouterRuntime {
         key,
         score: 0,
         stats: this.getWindowStats(key),
-        circuit: breaker,
+        cold,
         catalog,
       },
     }
@@ -2901,6 +2923,25 @@ export class RouterRuntime {
           finishTrace(trace, { outcome: 'rejected', wallMs: Date.now() - started })
           return
         }
+        // 📖 冷藏期间一律跳过，零例外（点名/pinned 也不放行）。
+        const pinnedEntry = this.evaluateCold(resolved.candidate.key)
+        if (pinnedEntry?.state === 'COLD') {
+          const until = Number.isFinite(pinnedEntry.coldUntil) ? new Date(pinnedEntry.coldUntil).toISOString() : null
+          this.sendProtocolError(res, protocol, 503,
+            `No available route: ${resolved.candidate.key} is in cold storage until ${until}`,
+            requestId,
+            {
+              code: 'cold_storage_active',
+              payload: {
+                model: resolved.candidate.key,
+                reason: pinnedEntry.coldReason || pinnedEntry.lastError || null,
+                cold_until: until,
+                cold_storage: this.coldStorageDetailsForSet(set),
+              },
+            })
+          finishTrace(trace, { outcome: 'rejected', wallMs: Date.now() - started })
+          return
+        }
         candidates = [resolved.candidate]
       } else {
         // 📖 G1: a bare model name (spec.kind 'unknown', e.g. 'deepseek-v4.1-
@@ -3034,12 +3075,32 @@ export class RouterRuntime {
     }
   }
 
+  // 📖 全组冷藏时错误体里的每席到期信息（验收尺 3）。
+  coldStorageDetailsForSet(set, { onlyKeys = null } = {}) {
+    const out = []
+    for (const model of set?.models || []) {
+      const key = modelKey(model.provider, model.model)
+      if (onlyKeys && !onlyKeys.has(key)) continue
+      const entry = this.evaluateCold(key)
+      if (!entry || entry.state !== 'COLD') continue
+      out.push({
+        model: key,
+        reason: entry.coldReason || entry.lastError || null,
+        cold_since: Number.isFinite(entry.coldSince) ? new Date(entry.coldSince).toISOString() : null,
+        cold_until: Number.isFinite(entry.coldUntil) ? new Date(entry.coldUntil).toISOString() : null,
+      })
+    }
+    return out
+  }
+
   sendAllModelsUnavailable(res, trace, set, requestId, protocol) {
     const health = this.getModelHealth(set)
     const quotaExhausted = [...this.quotaExhausted].filter((key) => set.models.some((model) => modelKey(model.provider, model.model) === key))
     const allAuthError = health.length > 0 && health.every((h) => h.state === 'AUTH_ERROR')
+    const allCold = health.length > 0 && health.every((h) => h.state === 'COLD')
     const allPaused = health.length > 0 && health.every((h) => h.state === 'QUOTA_PAUSED')
     const allStaleOrUnsupported = health.length > 0 && health.every((h) => h.state === 'STALE' || h.state === 'UNSUPPORTED')
+    const coldDetails = this.coldStorageDetailsForSet(set)
     // 📖 Issue #209: when every paused model is paused because its account is
     // out of credits, 429 + Retry-After would invite endless retries. Answer
     // 402 payment-required instead, with a dedicated error code.
@@ -3048,26 +3109,39 @@ export class RouterRuntime {
       && pausedDetails.length === health.length
       && pausedDetails.every((detail) => detail.failure_kind === FAILURE_KINDS.PROVIDER_CREDIT_EXHAUSTED)
     let statusCode = 503
-    if (allAuthError) statusCode = 401
+    // 📖 全组冷藏：直接报「没有可用线路」，不因伴随的 quota pause 改写成 429/402。
+    if (allCold) statusCode = 503
+    else if (allAuthError) statusCode = 401
     else if (allCreditExhausted) statusCode = 402
     else if (allPaused || (quotaExhausted.length === health.length && health.length > 0)) statusCode = 429
     else if (allStaleOrUnsupported) statusCode = 400
     const headers = statusCode === 429 ? this.retryAfterHeaders() : {}
     this.sendProtocolError(res, protocol, statusCode,
-      `All models in set are unavailable: ${set.name}`, requestId,
+      allCold
+        ? `No available routes in set: ${set.name} (all seats are in cold storage)`
+        : `All models in set are unavailable: ${set.name}`, requestId,
       {
-        code: statusCode === 401
-          ? 'invalid_api_key'
-          : statusCode === 402
-            ? PROVIDER_ERROR_CODES.CREDIT_EXHAUSTED
-            : statusCode === 429 ? 'insufficient_quota' : 'all_models_unavailable',
+        code: allCold
+          ? 'all_models_unavailable'
+          : statusCode === 401
+            ? 'invalid_api_key'
+            : statusCode === 402
+              ? PROVIDER_ERROR_CODES.CREDIT_EXHAUSTED
+              : statusCode === 429 ? 'insufficient_quota' : 'all_models_unavailable',
         headers,
-        payload: { set: set.name, models_tried: [], quota_exhausted: quotaExhausted, quota_exhausted_details: pausedDetails, model_health: health },
+        payload: {
+          set: set.name,
+          models_tried: [],
+          quota_exhausted: quotaExhausted,
+          quota_exhausted_details: pausedDetails,
+          cold_storage: coldDetails,
+          model_health: health,
+        },
       })
     void sendUsageTelemetry(this.config, {}, {
       event: 'app_router_all_down',
       mode: 'daemon',
-      properties: { set_name: set.name, models_tried: [], quota_exhausted_count: quotaExhausted.length },
+      properties: { set_name: set.name, models_tried: [], quota_exhausted_count: quotaExhausted.length, cold_storage_count: coldDetails.length },
     })
     finishTrace(trace, { outcome: 'all_failed', wallMs: Date.now() - new Date(trace.at).getTime() })
   }
@@ -3079,12 +3153,18 @@ export class RouterRuntime {
   // 📖 S1: models_tried carries the seat keys actually attempted so panels
   // and debugging see the real exhaustion, not a misleading empty list.
   sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName, tried = []) {
+    const coldDetails = this.coldStorageDetailsForSet(set)
     this.sendProtocolError(res, protocol, 503,
       `No healthy seat for model '${requestedModelName}' in set '${set?.name || 'unknown'}' (cross-model fallback disabled)`,
       requestId,
       {
         code: 'no_healthy_seat_for_model',
-        payload: { set: set?.name || null, requested_model: requestedModelName, models_tried: [...tried] },
+        payload: {
+          set: set?.name || null,
+          requested_model: requestedModelName,
+          models_tried: [...tried],
+          cold_storage: coldDetails,
+        },
       })
   }
 
@@ -3117,6 +3197,7 @@ export class RouterRuntime {
           failure_kinds: kinds,
           quota_exhausted: quotaExhausted,
           quota_exhausted_details: this.quotaDetailsForKeys(quotaExhausted),
+          cold_storage: this.coldStorageDetailsForSet(set),
           stream,
         },
       })
@@ -4787,7 +4868,7 @@ export class RouterRuntime {
       await sleep(100)
     }
     this.tokenTracker.flush({ force: true })
-    this.breakers.flush()
+    this.coldStorage.flush()
     this.history.flush()
     flushProbeCache()  // 📖 t1: persist any pending probe-cache deltas before exit
     if (this.runtimeTelemetryDirty) flushRuntimeTelemetryStore()  // 📖 t3
@@ -4978,7 +5059,7 @@ export async function buildDefaultRouterSet(config = {}, maxModels, options = {}
   }
 }
 
-export function createRouterRuntimeForTest({ config, port = 0, logger = null, tokenPath = ROUTER_TOKENS_PATH, breakersPath = null, historyPath = null, persistConfig = false } = {}) {
+export function createRouterRuntimeForTest({ config, port = 0, logger = null, tokenPath = ROUTER_TOKENS_PATH, coldStoragePath = null, historyPath = null, persistConfig = false } = {}) {
   const testLogger = logger || {
     level: 'error',
     error() {},
@@ -4993,8 +5074,8 @@ export function createRouterRuntimeForTest({ config, port = 0, logger = null, to
   // 📖 ~/.free-coding-models.json. A test that must exercise the real disk
   // 📖 round-trip (e.g. GH #208 API-key deletion) passes persistConfig: true
   // 📖 with FCM_CONFIG_DIR pointing at a throwaway directory.
-  // 📖 v2: breaker/history state also lands in unique tmp files, otherwise
-  // 📖 tests would inherit the machine's real persisted breaker state.
+  // 📖 v2: cold-storage/history state also lands in unique tmp files, otherwise
+  // 📖 tests would inherit the machine's real persisted cold-storage state.
   const testId = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
   return new RouterRuntime({
     config: config || {},
@@ -5003,7 +5084,7 @@ export function createRouterRuntimeForTest({ config, port = 0, logger = null, to
     tokenPath,
     persistConfig,
     paths: {
-      breakers: breakersPath || join(tmpdir(), `fcm-router-test-breakers-${testId}.json`),
+      coldStorage: coldStoragePath || join(tmpdir(), `fcm-router-test-cold-storage-${testId}.json`),
       history: historyPath || join(tmpdir(), `fcm-router-test-history-${testId}.json`),
     },
   })
