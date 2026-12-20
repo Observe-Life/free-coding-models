@@ -1235,9 +1235,17 @@ export function isPureEnvPlaceholder(value) {
 // 📖 model whose coding quality FCM cannot verify.
 export const CUSTOM_PROVIDER_TIERS = ['S+', 'S', 'A+', 'A', 'A-', 'B+', 'B', 'C']
 
-// 📖 Provider key shape: short, url-safe, cannot start with a digit or dot/dash.
+// 📖 Provider key shape: Unicode allowed (Chinese keys like 工作助手), but no
+// whitespace and no slash — the pin-call syntax `fcm:@<key>/<model>` splits on
+// the first slash, so a slash inside a key would corrupt parsing. Keys are
+// object keys, so duplicates collapse naturally. Existing ASCII keys keep working.
+const CUSTOM_PROVIDER_KEY_RE = /^[^\s/]{1,40}$/u
+// 📖 Review v2 F3: keys that are unreachable via URLs (`.`/`..` — WHATWG URL
+// normalizes them away, so /api/key/.. can never address the provider) or
+// unsafe as object keys (`__proto__`/`constructor`/`prototype` — assigning
+// `normalized[key]` walks the prototype chain and silently swallows the entry).
+const UNSAFE_PROVIDER_KEYS = new Set(['.', '..', '__proto__', 'constructor', 'prototype'])
 // 📖 Env var shape: classic identifier (letters, digits, underscore, no digit start).
-const CUSTOM_PROVIDER_KEY_RE = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/
 const CUSTOM_ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 
 // 📖 Validate + normalize one model tuple for a custom provider.
@@ -1287,6 +1295,7 @@ export function normalizeCustomProvidersSection(customProviders, builtinProvider
   for (const [rawKey, rawDef] of Object.entries(customProviders)) {
     const key = typeof rawKey === 'string' ? rawKey.trim() : ''
     if (!CUSTOM_PROVIDER_KEY_RE.test(key)) continue
+    if (UNSAFE_PROVIDER_KEYS.has(key)) continue
     if (builtins.has(key)) continue
     if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef)) continue
 

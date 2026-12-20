@@ -32,10 +32,13 @@ function parseUrlParams() {
   const params = new URLSearchParams(window.location.search)
   const out = {}
   
-  // 📖 Read pathname as the view slug
-  const pathname = window.location.pathname.replace(/^\/|\/$/g, '')
-  if (pathname && VALID_VIEWS.has(pathname)) {
-    out.view = pathname
+  // 📖 Read the pathname's FIRST segment as the view slug (deep-link fix §2.2):
+  // `/router-v2/sub/deep` restores the router-v2 view, `/settings/` restores
+  // settings. An unmatched first segment falls back to ?view= or dashboard.
+  const pathname = window.location.pathname.replace(/^\/+/, '')
+  const firstSegment = pathname.split('/')[0] || ''
+  if (firstSegment && VALID_VIEWS.has(firstSegment)) {
+    out.view = firstSegment
   } else if (params.has('view') && VALID_VIEWS.has(params.get('view'))) {
     out.view = params.get('view')
   } else {

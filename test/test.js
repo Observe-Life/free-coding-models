@@ -3338,10 +3338,12 @@ describe('router config helpers', () => {
     })
 
     assert.equal(router.enabled, true)
-    assert.equal(router.activeSet, 'fast-coding')
+    // 📖 Deep-link design §5.2: set names keep Unicode/special chars — only
+    // whitespace folds to dashes, so the '!' survives normalization now.
+    assert.equal(router.activeSet, 'fast-coding!')
     assert.equal(router.probeMode, DEFAULT_ROUTER_SETTINGS.probeMode)
-    assert.deepEqual(router.sets['fast-coding'].models.map((entry) => entry.priority), [1, 2])
-    assert.deepEqual(router.sets['fast-coding'].models.map((entry) => entry.provider), ['cerebras', 'groq'])
+    assert.deepEqual(router.sets['fast-coding!'].models.map((entry) => entry.priority), [1, 2])
+    assert.deepEqual(router.sets['fast-coding!'].models.map((entry) => entry.provider), ['cerebras', 'groq'])
   })
 
   it('builds a default router set with pinned models first, then keyed providers', async () => {
@@ -8748,10 +8750,12 @@ describe('custom providers normalization (issue #197)', () => {
       'ftp-only': { url: 'ftp://x.test/v1/chat/completions', models: [['m']] },
       'no-models': { url: 'https://empty.test/v1/chat/completions', models: [] },
       'models-not-array': { url: 'https://x.test/v1/chat/completions', models: 'nope' },
-      'bad-key~!': { url: 'https://x.test/v1/chat/completions', models: [['m']] },
-      '1starts-digit': { url: 'https://x.test/v1/chat/completions', models: [['m']] },
+      'has space': { url: 'https://x.test/v1/chat/completions', models: [['m']] },
+      'a/b': { url: 'https://x.test/v1/chat/completions', models: [['m']] },
       notAnObject: 'nope',
     })
+    // 📖 Deep-link design §5.2: keys only need to avoid whitespace and slashes,
+    // so 'bad-key~!' / '1starts-digit' are legal now (kept out of this drop list).
     assert.deepEqual(Object.keys(out), ['good'])
   })
 

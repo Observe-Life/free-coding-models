@@ -6,6 +6,9 @@
  * 📖 the TUI uses.
  */
 import { TOOL_MODE_ORDER } from '../../../src/core/tool-metadata.js'
+// 📖 VALID_VIEWS is derived from the single-source view catalog (deep-link fix
+// §2.1); do not add ids here directly — extend web/src/hooks/viewCatalog.js.
+import { VIEW_IDS } from './viewCatalog.js'
 
 const TIER_VALUES = new Set(['S+', 'S', 'A+', 'A', 'A-', 'B+', 'B', 'C', 'all'])
 const STATUS_VALUES = new Set(['up', 'down', 'pending', 'all'])
@@ -14,7 +17,7 @@ const SORT_VALUES = new Set([
   'latestPing', 'avg', 'condition', 'verdict', 'stability', 'uptime',
   'aiLatency', 'tps', 'trend',
 ])
-const VIEW_VALUES = new Set(['dashboard', 'settings', 'analytics', 'recommend', 'router', 'help', 'changelog', 'playground', 'install-endpoints', 'installed-models'])
+const VIEW_VALUES = VIEW_IDS
 const DIR_VALUES = new Set(['asc', 'desc'])
 const TOOL_MODE_VALUES = new Set(TOOL_MODE_ORDER)
 

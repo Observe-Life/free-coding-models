@@ -227,7 +227,15 @@ const PlaygroundChat = forwardRef(function PlaygroundChat({
     let servedKey = null
     const resolveServed = (resp) => {
       const headerKey = resp.headers.get('x-fcm-router-model')
-      servedKey = headerKey || (model !== 'fcm' ? model : null)
+      // 📖 Review v3 F6: the daemon percent-encodes non-ASCII served models
+      // into this header; decode for display so Chinese keys/ids render as
+      // written, falling back to the raw value when it is not valid
+      // percent-encoding (e.g. a literal % in a pure-ASCII model id).
+      let decoded = headerKey
+      if (headerKey && headerKey.includes('%')) {
+        try { decoded = decodeURIComponent(headerKey) } catch { decoded = headerKey }
+      }
+      servedKey = decoded || (model !== 'fcm' ? model : null)
       return parseModelKey(servedKey) || { provider: model, model: '' }
     }
 

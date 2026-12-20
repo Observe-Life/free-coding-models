@@ -391,10 +391,33 @@ function normalizeUpdaterSection(updater) {
   }
 }
 
-function normalizeRouterName(value, fallback = '') {
-  if (typeof value !== 'string') return fallback
-  return value.trim().replace(/\s+/g, '-').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64) || fallback
+// 📖 Review v2 F3: names that are unreachable via URLs (`.`/`..` — WHATWG URL
+// normalizes them away so /sets/.. can never address the group) or unsafe as
+// object keys (`__proto__`/`constructor`/`prototype` — assigning them walks the
+// prototype chain). Rejected at both the REST layer (400) and normalization
+// (dropped, so a poisoned config file can never resurrect them).
+const UNSAFE_ROUTER_NAMES = new Set([
+  '.', '..', '__proto__', 'constructor', 'prototype',
+  // 📖 Review v3 F5: the rest of Object.prototype's own keys — a group named
+  // `toString` was previously creatable via POST /sets and then shadowed the
+  // prototype during lookups. (hasOwn checks are the second defense line.)
+  ...Object.getOwnPropertyNames(Object.prototype),
+])
+
+export function isUnsafeRouterName(value) {
+  return typeof value === 'string' && UNSAFE_ROUTER_NAMES.has(value.trim())
 }
+
+function normalizeRouterSetName(value, fallback = '') {
+  if (typeof value !== 'string') return fallback
+  if (UNSAFE_ROUTER_NAMES.has(value.trim())) return fallback
+  // 📖 Set names (group keys) must keep Unicode (design §5.2): a Chinese name
+  // like「稳定免费」used to be stripped to '' by the ASCII-only filter and the
+  // whole group vanished. Only fold whitespace runs to dashes and cap length.
+  return value.trim().replace(/\s+/g, '-').slice(0, 64) || fallback
+}
+
+export { normalizeRouterSetName }
 
 function normalizePositiveInteger(value, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
   // 📖 Booleans coerce through Number() (true -> 1) and would turn a malformed
@@ -411,7 +434,9 @@ function normalizeRouterSetModels(models) {
   const normalized = []
   for (const entry of models) {
     if (!isPlainObject(entry)) continue
-    const provider = normalizeRouterName(entry.provider)
+    // 📖 Provider keys may be Unicode (Chinese custom-provider keys, design §5.2)
+    // and never contain whitespace, so trim-only preserves them verbatim.
+    const provider = typeof entry.provider === 'string' ? entry.provider.trim() : ''
     const model = typeof entry.model === 'string' ? entry.model.trim() : ''
     if (!provider || !model) continue
     const key = `${provider}/${model}`
@@ -433,7 +458,7 @@ function normalizeRouterSets(sets) {
   const normalized = {}
   for (const [rawName, rawSet] of Object.entries(sets)) {
     if (!isPlainObject(rawSet)) continue
-    const name = normalizeRouterName(rawSet.name, normalizeRouterName(rawName))
+    const name = normalizeRouterSetName(rawSet.name, normalizeRouterSetName(rawName))
     if (!name) continue
     normalized[name] = {
       name,
@@ -528,7 +553,7 @@ function normalizeRouterScoring(scoring) {
 export function normalizeRouterConfig(router) {
   if (!isPlainObject(router)) return null
   const sets = normalizeRouterSets(router.sets)
-  const activeSet = normalizeRouterName(router.activeSet, DEFAULT_ROUTER_SETTINGS.activeSet)
+  const activeSet = normalizeRouterSetName(router.activeSet, DEFAULT_ROUTER_SETTINGS.activeSet)
   const safeActiveSet = sets[activeSet] ? activeSet : (Object.keys(sets)[0] || activeSet)
   const probeMode = ['eco', 'balanced', 'aggressive'].includes(router.probeMode)
     ? router.probeMode

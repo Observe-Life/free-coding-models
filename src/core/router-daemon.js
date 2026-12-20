@@ -31,7 +31,7 @@
 
 import { createServer } from 'node:http'
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve as resolvePath, sep as pathSep } from 'node:path'
+import { dirname, join, resolve as resolvePath, sep as pathSep, extname, basename, relative } from 'node:path'
 import { fork, execFileSync } from 'node:child_process'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -45,8 +45,10 @@ import {
   DEFAULT_ROUTER_SETTINGS,
   getApiKey,
   isProviderEnabled,
+  isUnsafeRouterName,
   loadConfig,
   normalizeRouterConfig,
+  normalizeRouterSetName,
   persistApiKeysForProvider,
   saveConfig,
 } from './config.js'
@@ -473,6 +475,8 @@ export const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
+  '.xml': 'application/xml',
 }
 
 export function getWebModelsPayload(runtime) {
@@ -600,11 +604,23 @@ export function getWebConfigPayload(runtime) {
 export const WEB_DIST_DIR = resolvePath(__dirname, '..', '..', 'web', 'dist')
 
 export function serveStaticFromDist(res, absPath) {
-  const ext = absPath.slice(absPath.lastIndexOf('.'))
+  // 📖 extname() (lowercased) instead of slice(lastIndexOf('.')): the old take
+  // returned garbage for dot-less file names (e.g. /dist/LICENSE → "E") and
+  // missed uppercase extensions (.HTML) in the MIME lookup.
+  const ext = extname(absPath).toLowerCase()
   const ct = MIME_TYPES[ext] || 'application/octet-stream'
+  // 📖 /favicons/ holds non-hashed, occasionally refreshed icons (site.webmanifest,
+  // browserconfig.xml, favicon-16x16.png). Only Vite content-hashed asset names
+  // (e.g. index-BUyt3J_W.js) are content-addressed and deserve a one-year
+  // immutable cache; non-hashed favicon files degrade to one hour (design §1.4).
+  const isNonHashedFavicon = relative(WEB_DIST_DIR, absPath).split(pathSep)[0] === 'favicons'
+    && !/-[a-f0-9]{8,}\.[^.]+$/.test(basename(absPath))
+  const cacheControl = ext === '.html'
+    ? 'no-cache'
+    : isNonHashedFavicon ? 'public, max-age=3600' : 'public, max-age=31536000, immutable'
   res.writeHead(200, {
     'Content-Type': ct,
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+    'Cache-Control': cacheControl,
     'X-Content-Type-Options': 'nosniff',
   })
   res.end(readFileSync(absPath))
@@ -640,8 +656,11 @@ export function serveWebStaticFile(res, pathname, requestId) {
     stats = statSync(candidate)
   } catch (err) {
     if (err.code === 'ENOENT') {
-      // 📖 SPA fallback: unknown route → serve index.html so client-side routing wins.
-      serveSpaIndex(res)
+      // 📖 Tightened (design §1.3): no unconditional SPA fallback here anymore.
+      // Missing static assets must surface as JSON 404 so a broken asset link
+      // is never masked by index.html; SPA deep links are handled exclusively
+      // by serveStaticOrSpaFallback() at the end of handleHttp.
+      sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)
       return
     }
     sendError(res, 500, 'Failed to read static file', 'server_error', 'static_file_read_failed', requestId)
@@ -654,12 +673,120 @@ export function serveWebStaticFile(res, pathname, requestId) {
       serveStaticFromDist(res, dirIndex)
       return
     }
-    // 📖 Directory without index.html → fall back to SPA root.
-    serveSpaIndex(res)
+    // 📖 Directory without index.html → JSON 404 (resource-namespace semantics).
+    sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)
     return
   }
 
   serveStaticFromDist(res, candidate)
+}
+
+// 📖 Reserved first path segments (segment-boundary match, not startsWith) that
+// never reach the SPA fallback: unknown paths under them keep the JSON 404
+// semantics of the final handler. Inventory of handleHttp's GET branches
+// (design §1.2): /api/*, /v1/*, /v1beta/* + /upload/* (gemini passthrough),
+// /stream/*, /daemon/*, /sets/*, /health, /stats/*.
+const RESERVED_PATH_ROOTS = new Set(['api', 'v1', 'v1beta', 'upload', 'stream', 'daemon', 'sets', 'health', 'stats'])
+
+export function isReservedApiRoot(pathname) {
+  const first = String(pathname || '').replace(/^\/+/, '').split('/')[0]
+  return RESERVED_PATH_ROOTS.has(first)
+}
+
+function rawPathSegments(rawUrl) {
+  const rawPath = String(rawUrl || '').split('?')[0].split('#')[0]
+  return rawPath.split('/').filter(Boolean)
+}
+
+/**
+ * 📖 Final static / SPA fallback at the tail of handleHttp (design §1.1/§1.3).
+ * Returns true when the response was produced, false to fall through to the
+ * final JSON 404 (reserved API prefixes).
+ *
+ * Order contract: this must only be reached AFTER every API / pass-through
+ * route. Regression is guarded by test/deep-link.test.js (reserved-prefix suite).
+ */
+export function serveStaticOrSpaFallback(res, url, rawUrl, requestId) {
+  const pathname = url.pathname
+
+  // 1. Traversal guard on the RAW request path. WHATWG URL normalizes %2e%2e
+  //    dot segments while building url.pathname, so the escape check below
+  //    would never fire for /%2e%2e/... — inspect the raw segments instead.
+  for (const seg of rawPathSegments(rawUrl)) {
+    let decoded = seg
+    try { decoded = decodeURIComponent(seg) } catch { /* keep raw */ }
+    if (decoded === '..' || decoded === '.') {
+      sendError(res, 403, 'Forbidden', 'invalid_request_error', 'path_traversal_blocked', requestId)
+      return true
+    }
+  }
+
+  // 2. Reserved API prefixes → fall through to the final JSON 404 handler.
+  if (isReservedApiRoot(pathname)) return false
+
+  // 3. Resolve inside the dist root (same escape contract as serveWebStaticFile).
+  const requested = pathname === '/' ? '' : pathname.replace(/^\/+/, '')
+  const candidate = resolvePath(WEB_DIST_DIR, requested)
+  if (candidate !== WEB_DIST_DIR && !candidate.startsWith(WEB_DIST_DIR + pathSep)) {
+    sendError(res, 403, 'Forbidden', 'invalid_request_error', 'path_traversal_blocked', requestId)
+    return true
+  }
+
+  const requestedSegments = requested.split('/').filter(Boolean)
+
+  let stats
+  try {
+    stats = statSync(candidate)
+  } catch (err) {
+    // 📖 Review v2 B2: stat error classification. ENOTDIR fires when a middle
+    // segment is a real file (/index.html/foo), ENAMETOOLONG when one segment
+    // exceeds NAME_MAX (300-char path), ELOOP on symlink cycles. All of them
+    // mean "this path cannot exist", so they follow the SAME decision flow as
+    // ENOENT (reserved namespace → extname → SPA) instead of a 500.
+    if (!['ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ELOOP'].includes(err.code)) {
+      sendError(res, 500, 'Failed to read static file', 'server_error', 'static_file_read_failed', requestId)
+      return true
+    }
+    // 4. Missing resource namespaces never fall back to the SPA index.
+    if (requestedSegments[0] === 'assets' || requestedSegments[0] === 'favicons') {
+      sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)
+      return true
+    }
+    // 5. Missing path whose last segment carries an extension → JSON 404, so a
+    //    broken asset link is never masked by index.html. `/foo.` (extname '.')
+    //    counts as extension-bearing; trailing slashes are stripped first.
+    const last = requestedSegments[requestedSegments.length - 1] || ''
+    if (last && extname(last) !== '') {
+      sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)
+      return true
+    }
+    // 6. Extension-less deep link of any depth → SPA index (no-cache).
+    serveSpaIndex(res)
+    return true
+  }
+
+  // 7. Dot segments that actually resolve (dotfiles, build metadata like
+  //    .vite/manifest.json) are blocked. Non-existent dot paths fall through
+  //    above so literal odd paths (/..%2f..%2fetc/passwd, /.hidden) still serve
+  //    the SPA per the §1.5 judgment table.
+  if (requestedSegments.some((seg) => seg.startsWith('.'))) {
+    sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)
+    return true
+  }
+
+  if (stats.isDirectory()) {
+    const dirIndex = resolvePath(candidate, 'index.html')
+    if (dirIndex.startsWith(WEB_DIST_DIR + pathSep) && existsSync(dirIndex)) {
+      serveStaticFromDist(res, dirIndex)
+      return true
+    }
+    // 📖 Directory without index.html → JSON 404 (resource-namespace semantics).
+    sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)
+    return true
+  }
+
+  serveStaticFromDist(res, candidate)
+  return true
 }
 
 export function buildUpstreamMeta(response, text = '', providerKey = '') {
@@ -805,6 +932,22 @@ export function resolveProviderUrl(providerKey) {
   const url = sources[providerKey]?.url
   if (!url) return null
   return providerKey === 'cloudflare' ? resolveCloudflareUrl(url) : url
+}
+
+// 📖 True for user-defined customProviders entries (issue #197): their probe
+// behavior must mirror real routed traffic, which never carries the optional
+// `thinking` control (review v2 F1 — see probeCandidate).
+function isCustomProviderSource(providerKey) {
+  return sources[providerKey]?.custom === true
+}
+
+// 📖 Review v3 F5: existence/value lookups on config maps must be
+// own-property only. `sets['__proto__']` / `sources['toString']` walk the
+// prototype chain and answer "exists" for phantom groups (PUT /sets/__proto__
+// returned 200, GET /api/key/toString claimed a provider). isUnsafeRouterName
+// / UNSAFE_PROVIDER_KEYS stay as the first defense line; this is the second.
+function ownRouterSet(sets, name) {
+  return Object.hasOwn(sets, name) ? sets[name] : undefined
 }
 
 export function buildProviderModelsUrl(providerKey) {
@@ -1367,7 +1510,11 @@ export class RouterRuntime {
   getSet(setName = null) {
     const router = this.routerConfig()
     const name = setName || router.activeSet
-    return router.sets?.[name] || null
+    // 📖 Review v4 F8: existence lookups must be own-property only —
+    // `sets['__proto__']` / `sets['toString']` walked the prototype chain and
+    // answered as a phantom set (503 "all models unavailable" instead of 404).
+    if (!name) return null
+    return ownRouterSet(router.sets || {}, name) || null
   }
 
   listSetModels(set) {
@@ -2117,7 +2264,14 @@ export class RouterRuntime {
             body: JSON.stringify(buildChatCompletionPingBody(
               getApiModelId(candidate.provider, candidate.model),
               { stream: false },
-              { disableThinking: shouldUseDisabledThinkingForProvider(candidate.provider) }
+              // 📖 Review v2 F1 (wb-global red dot): custom providers are
+              // user-defined OpenAI-compatible endpoints — many strict
+              // gateways 400 the optional `thinking` control, and unlike
+              // ping() the probe path has no 400-retry, so a forced
+              // `thinking:disabled` left the probe window at uptime 0 while
+              // real calls (which never send it) succeeded. Custom endpoints
+              // therefore probe WITHOUT the field, matching real traffic.
+              { disableThinking: shouldUseDisabledThinkingForProvider(candidate.provider) && !isCustomProviderSource(candidate.provider) }
             )),
             signal: controller.signal,
           })
@@ -2482,13 +2636,95 @@ export class RouterRuntime {
     }
   }
 
+  // 📖 HTTP header values are latin-1 at the wire level: Node throws
+  // `Invalid character in header content` on anything else. Chinese provider
+  // keys and model ids must still be observable, so every non-printable-ASCII
+  // character is percent-encoded (RFC 5987 style, encodeURIComponent per char)
+  // while pure-ASCII values pass through byte-identical. JSON bodies, traces,
+  // history and breaker keys keep the raw Unicode — only the three decision
+  // headers go through this (review v2 B1: the throw happened AFTER
+  // markSuccess(), so the outer catch double-booked it as a network failure).
+  // 📖 Review v3 B1-R: the mapping must be TOTAL. A lone surrogate (U+D800–
+  // U+DFFF, e.g. \ud800 in a config key or model id) makes encodeURIComponent
+  // throw URIError — the old loop was not total and reproduced the original
+  // 502 + breaker-damage bug from one weird config character. Lone surrogates
+  // are now escaped as U+FFFD (%EF%BF%BD): any string in → latin-1 printable
+  // out, so res.writeHead can never throw from decisionHeaders input again.
+  // 📖 Review v3 F6: a literal `%` in a non-ASCII value is escaped as %25 so
+  // decodeURIComponent(header) round-trips the original value (模型%41 must
+  // not decode as 模型A). The pure-ASCII fast path above stays byte-identical
+  // (its % is a pre-existing decode caveat, out of F6's scope).
+  sanitizeHeaderValue(value) {
+    const text = String(value ?? '')
+    if (!/[^\x20-\x7e]/.test(text)) return text
+    let out = ''
+    for (const ch of text) {
+      const code = ch.codePointAt(0)
+      if (code >= 0xd800 && code <= 0xdfff) {
+        out += '%EF%BF%BD'
+        continue
+      }
+      if (code >= 32 && code <= 126) {
+        out += ch === '%' ? '%25' : ch
+        continue
+      }
+      try {
+        out += encodeURIComponent(ch)
+      } catch {
+        out += '%EF%BF%BD'
+      }
+    }
+    return out
+  }
+
+  // 📖 Review v3 B1-L: percent-encoding triples CJK bytes (9 wire chars per
+  // Chinese char), so an unbounded model header blows past the client's 16KB
+  // head limit (~600+ Chinese chars → UND_ERR_HEADERS_OVERFLOW). Cap the
+  // ENCODED value at `max` chars (same limit as x-fcm-v2-decision) and back
+  // off the cut so an escape sequence is never split — a trailing `%`,
+  // `%X`, or half a multi-byte UTF-8 escape would make decodeURIComponent
+  // throw on the consumer side.
+  headerValueForWire(value, max = 480) {
+    const raw = String(value ?? '')
+    const encoded = this.sanitizeHeaderValue(raw)
+    if (encoded.length <= max) return encoded
+    let cut = max
+    if (!/[^\x20-\x7e]/.test(raw)) {
+      // 📖 Pure-ASCII fast path output: no real escapes exist, only avoid
+      // ending on a dangling literal `%`.
+      while (cut > 0 && encoded[cut - 1] === '%') cut -= 1
+      return encoded.slice(0, cut)
+    }
+    // 📖 Encoded output: every % starts a real escape — verify the prefix
+    // still decodes cleanly, shrinking until it lands on a sequence boundary.
+    while (cut > 0) {
+      const prefix = encoded.slice(0, cut)
+      try {
+        decodeURIComponent(prefix)
+        return prefix
+      } catch {
+        cut -= 1
+      }
+    }
+    return ''
+  }
+
+  // 📖 Review v3 B1-R: a LOCAL header-build/write failure (URIError from
+  // percent-encoding, ERR_INVALID_CHAR from Node's header validation) is never
+  // an upstream network failure — it must not be classified as one, or the
+  // breaker punishes a healthy upstream for our own bug.
+  isLocalHeaderWriteError(error) {
+    return error instanceof URIError || error?.code === 'ERR_INVALID_CHAR'
+  }
+
   decisionHeaders(trace) {
     const lastModel = trace.attempts.length > 0 ? trace.attempts[trace.attempts.length - 1].model : 'none'
+    const modelHeader = this.headerValueForWire(trace.served_model || lastModel)
     return {
-      'x-fcm-router-model': trace.served_model || lastModel,
-      'x-fcm-v2-model': trace.served_model || lastModel,
+      'x-fcm-router-model': modelHeader,
+      'x-fcm-v2-model': modelHeader,
       'x-fcm-v2-attempts': String(trace.attempts.length),
-      'x-fcm-v2-decision': decisionHeaderValue(trace),
+      'x-fcm-v2-decision': this.headerValueForWire(decisionHeaderValue(trace)),
       'x-request-id': trace.request_id,
     }
   }
@@ -2919,14 +3155,6 @@ export class RouterRuntime {
             properties: { total_requests: this.totalRequestsRouted, active_set: this.routerConfig().activeSet },
           })
         }
-        this.addRequestLog({
-          request_id: requestId,
-          model: key,
-          status: response.status,
-          latency_ms: latencyMs,
-          tokens: usage?.total_tokens || 0,
-          failover: attemptIndex > 0,
-        })
         this.logger.info(`Routed to ${key} - ${latencyMs}ms`, { request_id: requestId, status: response.status })
         // 📖 Record the winning attempt BEFORE the response head is written so
         // the decision header shows the final status of this model.
@@ -2946,14 +3174,54 @@ export class RouterRuntime {
             responseText = JSON.stringify(parsed.value)
           }
         } catch {}
+        // 📖 Review v3 B1-R: writing the response head is a LOCAL operation.
+        // Decision headers are a total mapping now, but upstream-passed headers
+        // can still carry non-latin-1 junk. Its failure is never an upstream
+        // network failure: retry once with local headers only, and if even
+        // that fails, close out as a local error — no applyFailureVerdict,
+        // no breaker damage, and ONE requestLog entry (not a 200 + ERR
+        // double book; the served entry is written below, after the write).
+        let headerWriteError = null
         if (!res.writableEnded) {
-          res.writeHead(response.status, {
-            ...headerEntries(response.headers),
-            ...this.decisionHeaders(trace),
-            ...(isLastResort ? { 'x-fcm-v2-last-resort': 'true' } : {}),
-          })
-          res.end(responseText)
+          const decisionHeaders = this.decisionHeaders(trace)
+          const lastResortHeader = isLastResort ? { 'x-fcm-v2-last-resort': 'true' } : {}
+          try {
+            res.writeHead(response.status, {
+              ...headerEntries(response.headers),
+              ...decisionHeaders,
+              ...lastResortHeader,
+            })
+            res.end(responseText)
+          } catch (headError) {
+            this.logger.warn(`Invalid response head when serving ${key}; retrying with local headers only`, { request_id: requestId, reason: headError?.message || String(headError) })
+            try {
+              res.writeHead(response.status, {
+                'content-type': 'application/json; charset=utf-8',
+                ...decisionHeaders,
+                ...lastResortHeader,
+              })
+              res.end(responseText)
+            } catch (retryError) {
+              headerWriteError = retryError
+            }
+          }
         }
+        if (headerWriteError) {
+          const detail = headerWriteError?.message || String(headerWriteError)
+          this.logger.error(`Local header write failure for ${key}, not blaming upstream`, { request_id: requestId, reason: detail })
+          this.recordRouterError('local_header_error', requestId, { model: key, reason: detail })
+          this.addRequestLog({ request_id: requestId, model: key, status: 'ERR', latency_ms: latencyMs, tokens: 0, failover: attemptIndex > 0, error: `local_header_error: ${detail}` })
+          try { res.destroy() } catch {}
+          return { done: true, status: 502, reason: 'local_header_error', latencyMs }
+        }
+        this.addRequestLog({
+          request_id: requestId,
+          model: key,
+          status: response.status,
+          latency_ms: latencyMs,
+          tokens: usage?.total_tokens || 0,
+          failover: attemptIndex > 0,
+        })
         return { done: true, status: response.status, latencyMs }
       }
 
@@ -2977,6 +3245,16 @@ export class RouterRuntime {
         this.logger.info(`Client disconnected before upstream response from ${key}`, { request_id: requestId })
         trace.outcome = 'client_aborted'
         return { done: true, reason: 'client_aborted' }
+      }
+      // 📖 Review v3 B1-R (v5 debt): a LOCAL header-build failure (URIError
+      // from percent-encoding, ERR_INVALID_CHAR from header validation) is not
+      // an upstream network failure — never applyFailureVerdict, never damage
+      // the model's health for it.
+      if (this.isLocalHeaderWriteError(error)) {
+        const detail = error.message || String(error)
+        this.logger.error(`Local header failure for ${key}, not blaming upstream`, { request_id: requestId, reason: detail })
+        this.recordRouterError('local_header_error', requestId, { model: key, reason: detail })
+        return { done: true, status: 502, reason: 'local_header_error' }
       }
       const isBodyReadTimeout = error?.name === 'BodyReadTimeoutError'
       const verdict = isBodyReadTimeout || error.name === 'AbortError'
@@ -3093,8 +3371,10 @@ export class RouterRuntime {
         // 📖 Issue #137: when a previous model already sent partial data the
         // headers are on the wire; append with an SSE comment marker instead.
         if (!res.headersSent) {
-          res.writeHead(200, {
-            ...headerEntries(response.headers),
+          // 📖 Review v3 B1-R: writing the head is LOCAL — retry once with
+          // local headers only; if even that fails, surface a URIError so the
+          // outer catch classifies it as a local error (no breaker damage).
+          const streamDecisionHeaders = {
             // 📖 A forwarded stream is SSE by definition: override whatever
             // content-type the upstream declared (json/html/...).
             'Content-Type': 'text/event-stream',
@@ -3102,7 +3382,20 @@ export class RouterRuntime {
             Connection: 'keep-alive',
             ...this.decisionHeaders(trace),
             ...(isLastResort ? { 'x-fcm-v2-last-resort': 'true' } : {}),
-          })
+          }
+          try {
+            res.writeHead(200, {
+              ...headerEntries(response.headers),
+              ...streamDecisionHeaders,
+            })
+          } catch (headError) {
+            this.logger.warn(`Invalid upstream response headers from ${key}; retrying with local headers only`, { request_id: requestId, reason: headError?.message || String(headError) })
+            try {
+              res.writeHead(200, streamDecisionHeaders)
+            } catch (retryError) {
+              throw new URIError(`local_header_error: ${retryError?.message || String(retryError)}`)
+            }
+          }
         } else {
           try { res.write(`: fcm-router-failover-from=${key}\n\n`) } catch {}
         }
@@ -3240,6 +3533,16 @@ export class RouterRuntime {
         endClientStream()
         return { done: true, reason: 'client_aborted' }
       }
+      // 📖 Review v3 B1-R (v5 debt): a LOCAL header failure is not an upstream
+      // network failure — no breaker damage, one requestLog entry.
+      if (this.isLocalHeaderWriteError(error)) {
+        const detail = error.message || String(error)
+        this.logger.error(`Local header failure for ${key}, not blaming upstream`, { request_id: requestId, reason: detail })
+        this.recordRouterError('local_header_error', requestId, { model: key, reason: detail, stream: true })
+        this.addRequestLog({ request_id: requestId, model: key, status: 'ERR', latency_ms: null, tokens: 0, failover: attemptIndex > 0, error: `local_header_error: ${detail}`, stream: true })
+        endClientStream()
+        return { done: true, status: 502, reason: 'local_header_error' }
+      }
       const isStall = error?.message === 'stream_stall_timeout' || error.name === 'AbortError'
       const kind = error?.message === 'stream_stall_timeout'
         ? FAILURE_KINDS.STREAM_STALL
@@ -3361,6 +3664,14 @@ export class RouterRuntime {
         sendError(res, 400, 'Set name is required', 'invalid_request_error', 'missing_set_name', requestId)
         return
       }
+      // 📖 Review v2 F3: `.`/`..` are unreachable via URLs (WHATWG normalizes
+      // them away) and `__proto__` walks the prototype chain when stored as an
+      // object key — reject them explicitly instead of normalizing into a
+      // phantom group.
+      if (isUnsafeRouterName(name)) {
+        sendError(res, 400, 'Set name is not allowed', 'invalid_request_error', 'unsafe_set_name', requestId)
+        return
+      }
       const normalized = normalizeRouterConfig({
         ...router,
         sets: {
@@ -3376,13 +3687,18 @@ export class RouterRuntime {
       this.saveRouterConfig()
       this.markSetCustomized()
       this.broadcast('set_change', { old_set: router.activeSet, new_set: normalized.activeSet })
-      sendJson(res, 201, { set: normalized.sets[normalized.activeSet] || normalized.sets[name], router: normalized })
+      // 📖 Review v2 F2: normalizeRouterConfig folds whitespace ("my set" →
+      // "my-set"), so the response must look the set up under its NORMALIZED
+      // key. The previous normalized.sets[activeSet] fallback returned the
+      // ACTIVE group whenever the created name differed from activeSet.
+      const createdSetKey = normalizeRouterSetName(name)
+      sendJson(res, 201, { set: ownRouterSet(normalized.sets, createdSetKey) || null, router: normalized })
       return
     }
 
     if (activateMatch && req.method === 'POST') {
       const name = decodeURIComponent(activateMatch[1])
-      if (!router.sets[name]) {
+      if (!Object.hasOwn(router.sets, name)) {
         sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
         return
       }
@@ -3397,12 +3713,18 @@ export class RouterRuntime {
 
     if (setNameMatch && req.method === 'PUT') {
       const name = decodeURIComponent(setNameMatch[1])
-      if (!router.sets[name]) {
+      if (!Object.hasOwn(router.sets, name)) {
         sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
         return
       }
       const body = await readJsonBody(req)
       const nextName = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : name
+      // 📖 Review v2 F3: a rename into `.`/`..`/`__proto__` must be refused,
+      // not stored (same URL-unreachability / prototype-key hazards).
+      if (isUnsafeRouterName(nextName)) {
+        sendError(res, 400, 'Set name is not allowed', 'invalid_request_error', 'unsafe_set_name', requestId)
+        return
+      }
       const nextSets = { ...router.sets }
       delete nextSets[name]
       nextSets[nextName] = {
@@ -3416,13 +3738,17 @@ export class RouterRuntime {
       this.setRouterConfig(normalized)
       this.saveRouterConfig()
       this.markSetCustomized()
-      sendJson(res, 200, { set: normalized.sets[nextName], router: normalized })
+      // 📖 Review v2 F2: the stored group lives under the NORMALIZED name
+      // ("renamed set" → "renamed-set"); the previous lookup used the raw
+      // request name and answered undefined.
+      const renamedSetKey = normalizeRouterSetName(nextName)
+      sendJson(res, 200, { set: ownRouterSet(normalized.sets, renamedSetKey) || null, router: normalized })
       return
     }
 
     if (setNameMatch && req.method === 'DELETE') {
       const name = decodeURIComponent(setNameMatch[1])
-      if (!router.sets[name]) {
+      if (!Object.hasOwn(router.sets, name)) {
         sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
         return
       }
@@ -3436,13 +3762,27 @@ export class RouterRuntime {
       return
     }
 
+    // 📖 GET /sets/:name/models - read one set's model list. Deep-link design
+    // §5.4 #3 requires read access via an encoded (e.g. Chinese) set name;
+    // only POST/DELETE existed before, so reads went through GET /sets.
+    if (setModelsMatch && req.method === 'GET') {
+      const name = decodeURIComponent(setModelsMatch[1])
+      const set = ownRouterSet(router.sets, name)
+      if (!set) {
+        sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
+        return
+      }
+      sendJson(res, 200, { set: { name: set.name, models: set.models } })
+      return
+    }
+
     // 📖 POST /sets/:name/models - append a single model to a set. The model
     // 📖 is auto-prioritized to the end of the list (priority = count+1).
     // 📖 This is the granular alternative to PUT /sets/:name for clients
     // 📖 that just want to add one entry without resending the full array.
     if (setModelsMatch && req.method === 'POST') {
       const name = decodeURIComponent(setModelsMatch[1])
-      const set = router.sets[name]
+      const set = ownRouterSet(router.sets, name)
       if (!set) {
         sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
         return
@@ -3480,7 +3820,7 @@ export class RouterRuntime {
       this.saveRouterConfig()
       this.markSetCustomized()
       this.broadcast('set_change', { activeSet: this.routerConfig().activeSet, set: name, action: 'add', model: newEntry })
-      sendJson(res, 201, { set: normalized.sets[name], router: normalized }, { 'x-request-id': requestId })
+      sendJson(res, 201, { set: ownRouterSet(normalized.sets, name), router: normalized }, { 'x-request-id': requestId })
       void this.runProbeBurst()
       return
     }
@@ -3490,7 +3830,7 @@ export class RouterRuntime {
     // 📖 short and matches the POST shape).
     if (setModelsMatch && req.method === 'DELETE') {
       const name = decodeURIComponent(setModelsMatch[1])
-      const set = router.sets[name]
+      const set = ownRouterSet(router.sets, name)
       if (!set) {
         sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
         return
@@ -3518,7 +3858,7 @@ export class RouterRuntime {
       this.saveRouterConfig()
       this.markSetCustomized()
       this.broadcast('set_change', { activeSet: this.routerConfig().activeSet, set: name, action: 'remove', key: `${provider}/${model}` })
-      sendJson(res, 200, { set: normalized.sets[name], router: normalized }, { 'x-request-id': requestId })
+      sendJson(res, 200, { set: ownRouterSet(normalized.sets, name), router: normalized }, { 'x-request-id': requestId })
       return
     }
 
@@ -3529,7 +3869,7 @@ export class RouterRuntime {
     // 📖 internal `priority` numbering.
     if (setReorderMatch && req.method === 'POST') {
       const name = decodeURIComponent(setReorderMatch[1])
-      const set = router.sets[name]
+      const set = ownRouterSet(router.sets, name)
       if (!set) {
         sendError(res, 404, `Router set not found: ${name}`, 'invalid_request_error', 'set_not_found', requestId)
         return
@@ -3563,7 +3903,7 @@ export class RouterRuntime {
       this.saveRouterConfig()
       this.markSetCustomized()
       this.broadcast('set_change', { activeSet: this.routerConfig().activeSet, set: name, action: 'reorder', order: order.slice() })
-      sendJson(res, 200, { set: normalized.sets[name], router: normalized }, { 'x-request-id': requestId })
+      sendJson(res, 200, { set: ownRouterSet(normalized.sets, name), router: normalized }, { 'x-request-id': requestId })
       return
     }
 
@@ -3592,6 +3932,13 @@ export class RouterRuntime {
       return
     }
     const setName = decodeURIComponent(setSyncMatch[1])
+    // 📖 Review v4 F9: the sync route skipped the unsafe-name gate every other
+    // 📖 /sets/:name route applies (F3/F5) — POST /sets/__proto__/sync reached
+    // 📖 syncSet and answered 200 {ok:false} instead of 400.
+    if (isUnsafeRouterName(setName)) {
+      sendError(res, 400, 'Set name is not allowed', 'invalid_request_error', 'unsafe_set_name', requestId)
+      return
+    }
     try {
       const { syncSet } = await import('./sync-set.js')
       // 📖 Bound the probe budget to 16 so a sync from the Web UI never
@@ -4078,7 +4425,7 @@ export class RouterRuntime {
         const testMatch = url.pathname.match(/^\/api\/key\/([^/]+)\/test$/)
         if (testMatch && req.method === 'POST') {
           const providerKey = decodeURIComponent(testMatch[1])
-          if (!sources[providerKey]) {
+          if (!Object.hasOwn(sources, providerKey)) {
             sendError(res, 404, 'Unknown provider', 'invalid_request_error', 'unknown_provider', requestId)
             return
           }
@@ -4106,7 +4453,7 @@ export class RouterRuntime {
         }
         if (req.method === 'GET') {
           const providerKey = decodeURIComponent(url.pathname.slice('/api/key/'.length))
-          if (!providerKey || !sources[providerKey]) {
+          if (!providerKey || !Object.hasOwn(sources, providerKey)) {
             sendError(res, 404, 'Unknown provider', 'invalid_request_error', 'unknown_provider', requestId)
             return
           }
@@ -4207,18 +4554,6 @@ export class RouterRuntime {
         return
       }
 
-      // ─── Static file serving for web dashboard ────────────────────────────────
-      if (req.method === 'GET' && (
-        url.pathname === '/' || url.pathname === '/index.html' ||
-        url.pathname === '/styles.css' || url.pathname === '/app.js' ||
-        url.pathname.startsWith('/assets/') ||
-        url.pathname.endsWith('.js') || url.pathname.endsWith('.css') ||
-        url.pathname.endsWith('.svg') || url.pathname.endsWith('.png') ||
-        url.pathname.endsWith('.ico')
-      )) {
-        serveWebStaticFile(res, url.pathname, requestId)
-        return
-      }
       // ─── Anthropic-compatible routing surface (v2) ──────────────────────
       if (url.pathname === '/v1/messages') {
         if (req.method !== 'POST') {
@@ -4307,6 +4642,15 @@ export class RouterRuntime {
         const setMatch = url.pathname.match(/^\/v1\/sets\/([^/]+)\/chat\/completions$/)
         const body = await readJsonBody(req)
         await this.routeRequest({ req, res, body, setName: setMatch ? decodeURIComponent(setMatch[1]) : null, requestId })
+        return
+      }
+
+      // ─── Static / SPA deep-link fallback (MUST stay after every API route) ──
+      // 📖 Order contract (design 深链修复设计-v3.md §1.1): every API and
+      // pass-through route must match before this branch; unknown paths under
+      // reserved prefixes fall through to the JSON 404 below. Behavior is
+      // pinned by test/deep-link.test.js (static + reserved-prefix suites).
+      if ((req.method === 'GET' || req.method === 'HEAD') && serveStaticOrSpaFallback(res, url, req.url, requestId)) {
         return
       }
       sendError(res, 404, 'Not found', 'invalid_request_error', 'not_found', requestId)

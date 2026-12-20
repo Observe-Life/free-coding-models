@@ -43,6 +43,7 @@
  */
 
 import { sources, MODELS } from '../../sources.js'
+import { createHash } from 'node:crypto'
 import { PROVIDER_METADATA, ENV_VAR_NAMES } from './provider-metadata.js'
 import { PROVIDER_AUTH_ENDPOINTS } from './provider-key-tester.js'
 import { normalizeCustomProvidersSection } from './utils.js'
@@ -84,8 +85,48 @@ export function deriveAuthEndpointFromChatUrl(url) {
  * @param {string} key
  * @returns {string}
  */
-export function deriveCustomEnvVarName(key) {
-  return `FCM_CUSTOM_${String(key).toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
+export function deriveCustomEnvVarName(key, takenNames = null) {
+  const raw = String(key)
+  const base = `FCM_CUSTOM_${raw.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
+  const suffixFor = (salt) => createHash('sha256').update(salt, 'utf8').digest('hex').slice(0, 8).toUpperCase()
+  // 📖 Review v2 F4: every non-ASCII character folds to `_`, so「工作助手」and
+  // 「稳定免费」both produced FCM_CUSTOM_____ and two Chinese providers sharing
+  // tool configs would collide on one env var. Any key containing non-ASCII
+  // (or empty) input gets a short deterministic sha256 suffix instead; ASCII
+  // keys keep their stable historical name byte-for-byte.
+  let name
+  if (!/^[\x20-\x7e]+$/.test(raw)) {
+    name = `${base}${suffixFor(raw)}`
+  } else {
+    name = base
+  }
+  // 📖 Review v4 F7-R defect 2: astral (surrogate-pair) keys expand per UTF-16
+  // 📖 code unit, so a 23+ emoji key produced a 65–99 char name that breaks
+  // 📖 CUSTOM_ENV_VAR_RE's 64-char cap — and the cap must hold on EVERY branch,
+  // 📖 not just the collision one. Truncate the stem and keep an 8-hex content
+  // 📖 hash: two different keys' stems can fold equal (emoji → `_`), the hash
+  // 📖 cannot (modulo sha256 collisions). 54 + 1 + 1 + 8 = 64.
+  if (name.length > 64) {
+    name = `${name.slice(0, 54)}_H${suffixFor(raw)}`
+  }
+  // 📖 Review v3 F7: a crafted ASCII key can SPELL another key's derived name
+  // (`____82f23393` → FCM_CUSTOM_____82F23393, the name 工作助手 derives), and
+  // ASCII keys folding to the same shape (`a b` vs `a_b`) collide too. When a
+  // taken-name set is supplied, append a deterministic content-hash suffix
+  // instead of silently sharing one env var.
+  // 📖 Review v4 F7-R defect 1: the appended `_H<hash>` result was never
+  // re-checked against the taken set — a crafted chain could make the suffixed
+  // name land back on another key's name. Loop instead: every candidate is
+  // re-checked, rehashing with an attempt counter on repeat collisions, until
+  // unique — deterministic for a stable config key order, across restarts.
+  if (takenNames && takenNames.has(name)) {
+    for (let attempt = 0; ; attempt++) {
+      const stem = name.length > 54 ? name.slice(0, 54) : name
+      const candidate = `${stem}_H${suffixFor(attempt === 0 ? raw : `${raw}#${attempt}`)}`
+      if (!takenNames.has(candidate)) return candidate
+    }
+  }
+  return name
 }
 
 /**
@@ -131,6 +172,15 @@ export function applyCustomProviders(config) {
   }
 
   // ── Step 2: apply the current wave ──
+  // 📖 Review v3 F7: two-pass env var naming. Collect every name that is
+  // already taken (built-ins + user-declared envVars of this wave), then
+  // derive with collision-aware disambiguation, registering each name as it
+  // is assigned so two keys can never share one env var — deterministically
+  // across restarts (config key order is stable).
+  const takenEnvVars = new Set(Object.keys(ENV_VAR_NAMES))
+  for (const def of Object.values(customs)) {
+    if (def.envVar) takenEnvVars.add(def.envVar)
+  }
   for (const [key, def] of Object.entries(customs)) {
     sources[key] = {
       name: def.name,
@@ -157,8 +207,10 @@ export function applyCustomProviders(config) {
     }
     // 📖 Always register an env var name: tool config writers (OpenCode,
     // Kilo, endpoint installer) skip providers without one. User-declared
-    // envVar wins; otherwise a deterministic FCM_CUSTOM_* name is derived.
-    ENV_VAR_NAMES[key] = def.envVar || deriveCustomEnvVarName(key)
+    // envVar wins; otherwise a deterministic FCM_CUSTOM_* name is derived,
+    // disambiguated against every name already taken (review v3 F7).
+    ENV_VAR_NAMES[key] = def.envVar || deriveCustomEnvVarName(key, takenEnvVars)
+    takenEnvVars.add(ENV_VAR_NAMES[key])
 
     const authEndpoint = deriveAuthEndpointFromChatUrl(def.url)
     if (authEndpoint) {
