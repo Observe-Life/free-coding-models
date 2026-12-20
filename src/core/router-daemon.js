@@ -927,12 +927,11 @@ function gateReasonToKind(reason) {
   }
 }
 
-function parseLastResortModel(value) {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  const slashIdx = trimmed.indexOf('/')
-  if (slashIdx <= 0 || slashIdx === trimmed.length - 1) return null
-  return { provider: trimmed.slice(0, slashIdx), model: trimmed.slice(slashIdx + 1), key: trimmed }
+// 📖 B1 (用户拍板改向): the global last-resort model feature is removed. The
+// function and the config-field read stay so stored configs carrying a
+// residual lastResortModel load silently — the value is always ignored.
+function parseLastResortModel() {
+  return null
 }
 
 export function getApiModelId(providerKey, modelId) {
@@ -2922,7 +2921,7 @@ export class RouterRuntime {
         // (circuit OPEN, quota paused, ...) is "no healthy seat for the model",
         // not the generic set-wide unavailability.
         if (nameTierExists && !crossModelFallback) {
-          this.sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName)
+          this.sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName, [])
           return
         }
         this.sendAllModelsUnavailable(res, trace, set, requestId, protocol)
@@ -3006,37 +3005,16 @@ export class RouterRuntime {
         }
       }
 
-      // 📖 Last-resort escape hatch (v2): one final configured model outside
-      // the rotation gets a single shot before the client sees an error.
-      const lastResort = settings.lastResortModel
-      if (!pinned && lastResort && !tried.includes(lastResort.key) && !blockedProviders.has(lastResort.provider) && Date.now() <= deadline) {
-        const resolved = this.resolvePinnedCandidate({ provider: lastResort.provider, model: lastResort.model })
-        if (resolved.candidate) {
-          this.logger.warn(`All candidates failed; trying last-resort model ${lastResort.key}`, { request_id: requestId })
-          trace.last_resort_used = true
-          activeReq.current_model = lastResort.key
-          tried.push(lastResort.key)
-          traceAttempt(trace, lastResort.key, { status: null })
-          const result = stream
-            ? await this.proxyStreamingRequest({ req, res, body, candidate: resolved.candidate, requestId, attemptIndex, protocol, trace, isLastResort: true, anthropicModelName })
-            : await this.proxyJsonRequest({ req, res, body, candidate: resolved.candidate, requestId, attemptIndex, protocol, trace, isLastResort: true })
-          trace.attempts[trace.attempts.length - 1] = {
-            ...trace.attempts[trace.attempts.length - 1],
-            model: lastResort.key,
-            status: result.status ?? null,
-            latency_ms: result.latencyMs ?? null,
-            error: result.reason || null,
-            at: new Date().toISOString(),
-          }
-          if (result.verdict) failedKinds.push(result.verdict.kind)
-          if (result.done) return
-        }
-      }
+      // 📖 B1 (用户拍板改向): the global lastResortModel escape hatch is
+      // removed entirely — once the candidate chain is exhausted the request
+      // fails below: strict named tiers answer no_healthy_seat_for_model,
+      // pool groups answer the generic all-routed-models-failed error. A
+      // residual lastResortModel in stored config is silently ignored.
 
       // 📖 G3: strict mode + exhausted named tier answers with the specific
       // per-model error instead of the generic all-routed-models-failed one.
       if (nameTierExists && !crossModelFallback) {
-        this.sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName)
+        this.sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName, tried)
       } else {
         this.sendAllModelsFailed(res, trace, set, requestId, protocol, { tried, failedKinds, stream })
       }
@@ -3098,13 +3076,15 @@ export class RouterRuntime {
   // model but none of its seats are healthy (or all attempts failed) and
   // cross-model rotation is disabled, so the client must see WHICH model is
   // out instead of the generic all-routed-models-failed message.
-  sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName) {
+  // 📖 S1: models_tried carries the seat keys actually attempted so panels
+  // and debugging see the real exhaustion, not a misleading empty list.
+  sendNoHealthySeatForModel(res, trace, set, requestId, protocol, requestedModelName, tried = []) {
     this.sendProtocolError(res, protocol, 503,
       `No healthy seat for model '${requestedModelName}' in set '${set?.name || 'unknown'}' (cross-model fallback disabled)`,
       requestId,
       {
         code: 'no_healthy_seat_for_model',
-        payload: { set: set?.name || null, requested_model: requestedModelName, models_tried: [] },
+        payload: { set: set?.name || null, requested_model: requestedModelName, models_tried: [...tried] },
       })
   }
 
@@ -3142,7 +3122,7 @@ export class RouterRuntime {
       })
   }
 
-  async proxyJsonRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace, isLastResort = false }) {
+  async proxyJsonRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace }) {
     const key = candidate.key
     const apiKey = this.getApiKeyForProvider(candidate.provider)
     const providerUrl = resolveProviderUrl(candidate.provider)
@@ -3266,12 +3246,10 @@ export class RouterRuntime {
         let headerWriteError = null
         if (!res.writableEnded) {
           const decisionHeaders = this.decisionHeaders(trace)
-          const lastResortHeader = isLastResort ? { 'x-fcm-v2-last-resort': 'true' } : {}
           try {
             res.writeHead(response.status, {
               ...headerEntries(response.headers),
               ...decisionHeaders,
-              ...lastResortHeader,
             })
             res.end(responseText)
           } catch (headError) {
@@ -3280,7 +3258,6 @@ export class RouterRuntime {
               res.writeHead(response.status, {
                 'content-type': 'application/json; charset=utf-8',
                 ...decisionHeaders,
-                ...lastResortHeader,
               })
               res.end(responseText)
             } catch (retryError) {
@@ -3353,7 +3330,7 @@ export class RouterRuntime {
     }
   }
 
-  async proxyStreamingRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace, isLastResort = false, anthropicModelName = null }) {
+  async proxyStreamingRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace, anthropicModelName = null }) {
     const key = candidate.key
     const activeReq = this.activeRequests.get(requestId)
     if (activeReq) {
@@ -3463,7 +3440,6 @@ export class RouterRuntime {
             'Cache-Control': 'no-cache',
             Connection: 'keep-alive',
             ...this.decisionHeaders(trace),
-            ...(isLastResort ? { 'x-fcm-v2-last-resort': 'true' } : {}),
           }
           try {
             res.writeHead(200, {

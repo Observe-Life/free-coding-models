@@ -494,7 +494,6 @@ export default Object.freeze({
   'router.v2.degraded': '{count} degraded',
   'router.v2.open': '{count} open',
   'router.v2.strict': 'strict',
-  'router.v2.lastResort': 'last resort: {model}',
   'router.v2.fallbackChain': 'Fallback chain',
   'router.v2.exactOrder': 'the exact order the next request will try',
   'router.v2.lastLatency': 'Last latency',

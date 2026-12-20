@@ -180,6 +180,8 @@ function buildRouterV2TestConfig(models, overrides = {}) {
       // 📖 Issue #209 tests route through the provider whose gateway returns a
       // billing notice as the assistant message.
       pollinations: 'pk-router-v2-test',
+      // 📖 B1 tests use a cerebras seat OUTSIDE the group as lastResortModel.
+      cerebras: 'csk-router-v2-test',
     },
     router,
   }
@@ -809,9 +811,11 @@ test('v2 pinned model failure does NOT fail over to the rest of the set', async 
   })
 })
 
-// ─── 9. Global last-resort model ────────────────────────────────────────────
+// ─── 9. Global last-resort model (feature removed) ──────────────────────────
 
-test('v2 tries the configured last-resort model when the whole set fails', async () => {
+// 📖 用户拍板：全局 lastResortModel 兜底功能整体摘除。存量配置残留该字段被
+// 📖 静默忽略：整组耗尽就是失败返回，lastResort 目标席零请求。
+test('v2 ignores a residual lastResortModel config — whole-set failure stays a failure', async () => {
   await withMockProvider(() => ({ status: 503, body: { error: { message: 'down' } } }), async (groqProvider) => {
     await withMockProvider(() => ({ body: okBody('chatcmpl-lastresort') }), async (nvidiaProvider) => {
       await withSourceUrls({ groq: groqProvider.url, nvidia: nvidiaProvider.url }, async () => {
@@ -820,10 +824,10 @@ test('v2 tries the configured last-resort model when the whole set fails', async
         ], { maxRetries: 0, lastResortModel: `nvidia/${TEST_MODELS.nvidia}` })
         await withRouterV2TestServer(config, async ({ baseUrl }) => {
           const response = await postChat(baseUrl)
-          const payload = await response.json()
-          assert.equal(response.status, 200)
-          assert.equal(payload.id, 'chatcmpl-lastresort')
-          assert.equal(response.headers.get('x-fcm-v2-last-resort'), 'true')
+          await response.json()
+          assert.ok(response.status >= 500, 'whole-set failure must NOT be answered by the removed last-resort seat')
+          assert.notEqual(response.headers.get('x-fcm-v2-last-resort'), 'true')
+          assert.equal(nvidiaProvider.requests.length, 0, 'the last-resort target must receive ZERO requests')
         })
       })
     })
@@ -1254,7 +1258,6 @@ describe('schema normalizer: parallel tool results (router v2 E2E fix)', () => {
 describe('router failover v2 field round-trip', () => {
   it('preserves documented v2 failover fields through normalizeRouterConfig', () => {
     const v2Fields = {
-      lastResortModel: 'cloudflare/@cf/openai/gpt-oss-120b',
       bodyReadTimeoutMs: 30000,
       totalBudgetMs: 120000,
       contentValidation: 'strict',
@@ -1274,6 +1277,19 @@ describe('router failover v2 field round-trip', () => {
     for (const [key, value] of Object.entries(v2Fields)) {
       assert.deepEqual(router.failover[key], value, `${key} must survive load()/save() normalization`)
     }
+    // 📖 B1 removal: a residual lastResortModel in stored config round-trips
+    // through normalization untouched (extras passthrough, no error) — the
+    // daemon's failoverSettings() always parses it to null and ignores it
+    // (locked end-to-end by the B1 zero-request tests below).
+    const legacy = normalizeRouterConfig({
+      enabled: true,
+      port: 19380,
+      activeSet: 'main',
+      sets: { main: { models: [{ modelId: 'x', provider: 'p', providerKey: 'p', modelName: 'x' }] } },
+      failover: { maxRetries: 3, streamStallTimeoutMs: 25000, requestTimeoutMs: 60000, lastResortModel: 'cloudflare/@cf/openai/gpt-oss-120b' },
+    })
+    assert.equal(legacy.failover.lastResortModel, 'cloudflare/@cf/openai/gpt-oss-120b', 'a residual value round-trips untouched and is ignored at runtime')
+    assert.equal(router.failover.lastResortModel, undefined, 'fresh configs carry no lastResortModel key')
     // 📖 The three v1 knobs stay clamped/normalized, not passthrough
     assert.equal(router.failover.maxRetries, 3)
     assert.equal(router.failover.streamStallTimeoutMs, 25000)
@@ -1648,5 +1664,103 @@ test('G3 API: POST /sets and PUT /sets/:name accept, validate and echo crossMode
     resp = await fetch(`${baseUrl}/sets/g3-set`, { method: 'PUT', headers: jsonHeaders, body: JSON.stringify({ crossModelFallback: 'yes' }) })
     set = (await resp.json()).set
     assert.equal(set.crossModelFallback, false, 'non-boolean must not enable fallback')
+  })
+})
+
+// ─── B1: the global lastResortModel escape hatch is removed ─────────────────
+
+// 📖 用户拍板：全局兜底模型功能整体摘除——任意分组形态（严格/池）下，组内席
+// 📖 全部耗尽即失败返回：严格点名报 no_healthy_seat_for_model、池组报整组
+// 📖 失败；lastResort 目标席零请求、无 x-fcm-v2-last-resort 头、
+// 📖 trace.last_resort_used=false。存量配置残留该字段被静默忽略。
+// 📖 G1/G3 同名席匹配与跨模型开关逻辑不动。
+
+// 📖 组内 glm 席恒 503；lastResort 目标席（组外 cerebras）mock 恒 200——
+// 📖 若兜底未被摘除，它会收到请求并 200 应答，下面的反向断言即红。
+async function withG3AllSeatsDown(fn) {
+  await withMockProvider(() => ({ status: 503, body: { error: { message: 'deepseek seat down' } } }), async (nvidiaProvider) => {
+    await withMockProvider(() => ({ status: 503, body: { error: { message: 'deepseek seat down' } } }), async (groqProvider) => {
+      await withMockProvider(() => ({ status: 503, body: { error: { message: 'glm seat down' } } }), async (pollinationsProvider) => {
+        await withMockProvider(() => ({ body: okBody('chatcmpl-lastresort') }), async (cerebrasProvider) => {
+          const mocks = { nvidia: nvidiaProvider, groq: groqProvider, pollinations: pollinationsProvider, cerebras: cerebrasProvider }
+          await withSourceUrls({
+            nvidia: nvidiaProvider.url,
+            groq: groqProvider.url,
+            pollinations: pollinationsProvider.url,
+            cerebras: cerebrasProvider.url,
+          }, async () => fn(mocks))
+        })
+      })
+    })
+  })
+}
+
+// 📖 lastResort 目标席不在组内，需要手动补 catalog 条目（API key 在 harness 中）。
+function injectLastResortCatalog(runtime, provider, modelId) {
+  runtime.modelCatalog.set(modelKey(provider, modelId), {
+    providerKey: provider,
+    modelId,
+    label: modelId,
+    tier: 'free',
+    sweScore: 0,
+    ctx: 128000,
+    routeable: true,
+  })
+}
+
+test('B1: strict group — seats exhausted means failure, lastResort target gets ZERO requests', async () => {
+  await withG3AllSeatsDown(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(G3_MODELS, { lastResortModel: 'cerebras/global:hy4-70b' }), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, G3_MODELS)
+      injectLastResortCatalog(runtime, 'cerebras', 'global:hy4-70b')
+      const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+      assert.equal(response.status, 503, 'strict group must fail as no_healthy_seat_for_model')
+      const payload = await response.json()
+      assert.equal(payload.error?.code, 'no_healthy_seat_for_model')
+      assert.notEqual(response.headers.get('x-fcm-v2-last-resort'), 'true')
+      assert.equal(mocks.cerebras.requests.length, 0, 'the last-resort target must receive ZERO requests')
+      assert.equal(mocks.pollinations.requests.length, 0, 'cross-model seats must receive ZERO requests in strict mode')
+      const historyResp = await fetch(`${baseUrl}/api/router-v2/history?limit=1`)
+      const entry = (await historyResp.json()).entries[0]
+      assert.notEqual(entry.last_resort_used, true, 'trace must never flag last-resort usage')
+      assert.ok(
+        entry.attempts.every((a) => a.model.endsWith('deepseek-v4.1-flash')),
+        `trace must show only same-name seat attempts: ${JSON.stringify(entry.attempts)}`,
+      )
+    })
+  })
+})
+
+test('B1: pool group (crossModelFallback:true) — seats exhausted means whole-set failure, lastResort target gets ZERO requests', async () => {
+  await withG3AllSeatsDown(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(G3_MODELS, { crossModelFallback: true, lastResortModel: 'cerebras/global:hy4-70b' }), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, G3_MODELS)
+      injectLastResortCatalog(runtime, 'cerebras', 'global:hy4-70b')
+      const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+      assert.ok(response.status >= 500, 'pool group exhaustion must fail instead of hitting the last-resort seat')
+      assert.notEqual(response.headers.get('x-fcm-v2-last-resort'), 'true')
+      assert.equal(mocks.cerebras.requests.length, 0, 'the last-resort target must receive ZERO requests')
+      const historyResp = await fetch(`${baseUrl}/api/router-v2/history?limit=1`)
+      const entry = (await historyResp.json()).entries[0]
+      assert.notEqual(entry.last_resort_used, true, 'trace must never flag last-resort usage')
+    })
+  })
+})
+
+test('S1: strict no_healthy_seat_for_model payload lists the seats actually tried', async () => {
+  await withG3DeepseekDown(async (mocks) => {
+    await withRouterV2TestServer(realmConfig(G3_MODELS), async ({ baseUrl, runtime }) => {
+      injectRealmCatalog(runtime, G3_MODELS)
+      const response = await postChat(baseUrl, { model: 'deepseek-v4.1-flash' })
+      assert.equal(response.status, 503)
+      assert.equal(mocks.nvidia.requests.length, 1)
+      const payload = await response.json()
+      assert.equal(payload.error?.code, 'no_healthy_seat_for_model')
+      assert.deepEqual(
+        payload.error?.models_tried,
+        ['groq/global:deepseek-v4.1-flash', 'nvidia/global:deepseek-v4.1-flash'],
+        'models_tried must list the same-name seats actually attempted',
+      )
+    })
   })
 })

@@ -5,7 +5,7 @@
  * 📖 Shows what the v1 router page could not: live breaker states including
  * DEGRADED and QUOTA_PAUSED (with expiry), the per-request fallback chain
  * (each attempt with its status/error plus every skipped model and the skip
- * reason), the global last-resort model, and a "test via router" action per
+ * reason), and a "test via router" action per
  * model that sends a REAL pinned request through the daemon's full chain
  * (normalization, pre-prompt, content gate), not around it.
  *
@@ -184,9 +184,6 @@ export default function RouterV2View({ onClose, onToast }) {
             <div className={styles.card}>
               <span className={styles.cardLabel}>{t('router.v2.validation')}</span>
               <span className={styles.cardValue}>{stats?.failover?.contentValidation || t('router.v2.strict')}</span>
-              <span className={styles.cardSub}>
-                {t('router.v2.lastResort', { model: stats?.failover?.lastResortModel || t('common.disabled').toLowerCase() })}
-              </span>
             </div>
           </div>
 

@@ -494,7 +494,6 @@ export default Object.freeze({
   'router.v2.degraded': '{count} 个降级',
   'router.v2.open': '{count} 个熔断',
   'router.v2.strict': '严格',
-  'router.v2.lastResort': '最后备用：{model}',
   'router.v2.fallbackChain': '故障转移链',
   'router.v2.exactOrder': '下一次请求将按此顺序尝试',
   'router.v2.lastLatency': '最近延迟',
